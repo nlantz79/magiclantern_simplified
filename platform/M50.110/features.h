@@ -37,4 +37,7 @@
 #define CONFIG_CRASH_LOG
 #define CONFIG_AUTOBACKUP_ROM
 
+// Fast disk logging (adtglog2) - Bilal Fakhouri
+#define FEATURE_DISK_LOG
+
 #undef CONFIG_PROP_REQUEST_CHANGE
