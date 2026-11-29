@@ -1,3 +1,16 @@
+> **Unofficial personal fork (nlantz79, branch `m50-nick`)**
+>
+> This is an unofficial, personal fork of Magic Lantern
+> ([reticulatedpines/magiclantern_simplified](https://github.com/reticulatedpines/magiclantern_simplified)),
+> used mainly for experiments on the Canon EOS M50 (firmware 1.1.0).
+>
+> - It is **not** endorsed by, affiliated with, or supported by the Magic Lantern team.
+> - Changes in this fork may be **AI-assisted** and are experimental. Use at your own risk.
+> - **Do not report bugs from this fork to the Magic Lantern team**, forum, or Discord.
+>   Reproduce on an official build first.
+> - Magic Lantern is licensed under the GPL (see `COPYING`); all original copyright
+>   and credits (see `doc/CREDITS.txt`) remain with their authors.
+
 Magic Lantern
 =============
 
