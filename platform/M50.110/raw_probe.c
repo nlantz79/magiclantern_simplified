@@ -278,6 +278,223 @@ out:
     rp_busy = 0;
 }
 
+/*
+ * ---- probe v2 (after Nick's first run, commit df9431f) ----
+ *
+ * Findings from that run (photo-mode LiveView, 1x, lv_save_raw(1) active):
+ *  - the RAM at the pointer in 0xD1C8 holds a real 14-bit packed Bayer frame
+ *    (ML raw_pixblock packing, black level ~2047, optical black on the left);
+ *  - row pitch measured offline: 4368 px = 7644 bytes; active image starts
+ *    around column 264 / row 34;
+ *  - 0xD1D8 increments once per LV frame (~40 ms), 0xD130 looks like a
+ *    millisecond frame timestamp advancing by the value in 0xD128 (40/50).
+ * All of this is from ONE mode; other modes (movie, zoom) may differ.
+ */
+#define RP_PITCH_PHOTO_LV   7644        /* bytes per row, measured in photo LV */
+#define RP_WIDTH_PHOTO_LV   4368        /* pixels per row, incl. optical black */
+#define RP_ACTIVE_X1        264
+#define RP_ACTIVE_Y1        34
+#define RP_FRAME_CTR_ADDR   0xD1D8
+#define RP_SNAP_MAX         (16 * 1024 * 1024)
+#define RP_SNAP_CHUNK       (1024 * 1024)
+#define RP_SNAP_MAXCHUNKS   (RP_SNAP_MAX / RP_SNAP_CHUNK)
+#define RP_SNAP_FILE        "ML/LOGS/RAWFRM.BIN"
+
+static uint32_t rp_ctr(void)
+{
+    return MEM(UNCACHEABLE(RP_FRAME_CTR_ADDR));
+}
+
+/* wait for the LV frame counter to change; returns 1 if it did */
+static int rp_wait_frame(int timeout_ms)
+{
+    uint32_t c = rp_ctr();
+    int t0 = get_ms_clock();
+    while (get_ms_clock() - t0 < timeout_ms)
+    {
+        if (rp_ctr() != c) return 1;
+        msleep(2);
+    }
+    return 0;
+}
+
+/* decode one 14-bit pixel from ML's raw_pixblock packing (8 px / 14 bytes) */
+static int rp_px14(uint32_t buf, int pitch, int x, int y)
+{
+    volatile uint16_t *w = (volatile uint16_t *)UNCACHEABLE(buf + y * pitch + (x / 8) * 14);
+    switch (x & 7)
+    {
+        case 0: return w[0] >> 2;
+        case 1: return ((w[0] & 0x3) << 12) | (w[1] >> 4);
+        case 2: return ((w[1] & 0xF) << 10) | (w[2] >> 6);
+        case 3: return ((w[2] & 0x3F) << 8) | (w[3] >> 8);
+        case 4: return ((w[3] & 0xFF) << 6) | (w[4] >> 10);
+        case 5: return ((w[4] & 0x3FF) << 4) | (w[5] >> 12);
+        case 6: return ((w[5] & 0xFFF) << 2) | (w[6] >> 14);
+        default: return w[6] & 0x3FFF;
+    }
+}
+
+/* Grab one whole raw frame into RAM as fast as possible, then save it. */
+static void rp_snapshot(void)
+{
+    if (rp_busy) return;
+    rp_busy = 1;
+    if (!lv)
+    {
+        NotifyBox(3000, "RAW probe: enter LiveView first");
+        rp_busy = 0;
+        return;
+    }
+    FILE *f = rp_open_log();
+    if (!f) { rp_busy = 0; return; }
+
+    void *chunks[RP_SNAP_MAXCHUNKS] = {0};
+    int nchunks = 0;
+    FILE *d = 0;
+
+    /* this item needs the raw stream, so it turns it on itself
+     * (same calls as the toggle; tested without problems in run B) */
+    int was = rp_enable_lv_raw;
+    rp_enable_lv_raw = 1;
+    rp_lv_raw_start(f);
+    rp_enable_lv_raw = was;
+
+    uint32_t ptr = MEM(UNCACHEABLE(RP_RAW_PTR_ADDR));
+    uint32_t sz  = MEM(UNCACHEABLE(RP_RAW_SIZE_ADDR));
+    if (!rp_valid_ram_ptr(ptr))
+    {
+        my_fprintf(f, "snap: ptr %08X not RAM, abort\n", ptr);
+        NotifyBox(4000, "RAW probe: no valid buffer ptr");
+        goto out;
+    }
+    uint32_t len = (sz && sz <= RP_SNAP_MAX) ? sz : RP_SNAP_MAX;
+    if ((uint32_t)CACHEABLE(ptr) + len > RP_RAM_SIZE)
+        len = RP_RAM_SIZE - (uint32_t)CACHEABLE(ptr);
+
+    for (nchunks = 0; (uint32_t)nchunks * RP_SNAP_CHUNK < len && nchunks < RP_SNAP_MAXCHUNKS; nchunks++)
+    {
+        chunks[nchunks] = fio_malloc(RP_SNAP_CHUNK);
+        if (!chunks[nchunks]) break;
+    }
+    if ((uint32_t)nchunks * RP_SNAP_CHUNK < len)
+    {
+        my_fprintf(f, "snap: only got %d x 1MB, saving %d bytes of %d\n",
+                   nchunks, nchunks * RP_SNAP_CHUNK, len);
+        len = nchunks * RP_SNAP_CHUNK;
+    }
+    if (!len) goto out;
+
+    int synced = rp_wait_frame(200);
+    uint32_t c0 = rp_ctr();
+    int t0 = get_ms_clock();
+    for (int i = 0; i < nchunks; i++)
+    {
+        uint32_t off = i * RP_SNAP_CHUNK;
+        uint32_t n = MIN(RP_SNAP_CHUNK, len - off);
+        memcpy(chunks[i], UNCACHEABLE(ptr + off), n);
+    }
+    int t1 = get_ms_clock();
+    uint32_t c1 = rp_ctr();
+
+    my_fprintf(f, "snap: ptr=%08X len=%d (D1C4=%08X) synced=%d copy=%d ms frames %X->%X D128=%X D130=%X\n",
+               ptr, len, sz, synced, t1 - t0, c0, c1,
+               MEM(UNCACHEABLE(0xD128)), MEM(UNCACHEABLE(0xD130)));
+
+    d = FIO_CreateFile(RP_SNAP_FILE);
+    if (!d) { my_fprintf(f, "snap: cannot create file\n"); goto out; }
+    NotifyBox(10000, "RAW probe: saving %d KB...", len / 1024);
+    info_led_on();
+    uint32_t done = 0;
+    for (int i = 0; i < nchunks && done < len; i++)
+    {
+        uint32_t n = MIN(RP_SNAP_CHUNK, len - done);
+        if (FIO_WriteFile(d, chunks[i], n) != (int)n)
+        {
+            my_fprintf(f, "snap: write error at %X\n", done);
+            break;
+        }
+        done += n;
+    }
+    info_led_off();
+    my_fprintf(f, "snap: wrote %d bytes to " RP_SNAP_FILE "\n", done);
+    NotifyBox(4000, "RAW probe: frame saved (%d KB)", done / 1024);
+
+out:
+    rp_lv_raw_stop(f);
+    if (d) FIO_CloseFile(d);
+    for (int i = 0; i < RP_SNAP_MAXCHUNKS; i++)
+        if (chunks[i]) fio_free(chunks[i]);
+    FIO_CloseFile(f);
+    rp_busy = 0;
+}
+
+/* First live use of the raw stream: read raw levels from the live buffer. */
+static void rp_spotmeter(void)
+{
+    if (rp_busy) return;
+    rp_busy = 1;
+    if (!lv)
+    {
+        NotifyBox(3000, "RAW probe: enter LiveView first");
+        rp_busy = 0;
+        return;
+    }
+    FILE *f = rp_open_log();
+
+    int was = rp_enable_lv_raw;
+    rp_enable_lv_raw = 1;
+    rp_lv_raw_start(f);
+    rp_enable_lv_raw = was;
+
+    uint32_t ptr = MEM(UNCACHEABLE(RP_RAW_PTR_ADDR));
+    if (!rp_valid_ram_ptr(ptr))
+    {
+        NotifyBox(4000, "RAW probe: no valid buffer ptr");
+        goto out;
+    }
+
+    const int pitch = RP_PITCH_PHOTO_LV;
+    /* centre of the region we know is valid (rows 34..~1090 seen so far) */
+    const int cx = RP_ACTIVE_X1 + (RP_WIDTH_PHOTO_LV - RP_ACTIVE_X1) / 2;
+    const int cy = RP_ACTIVE_Y1 + 500;
+
+    for (int it = 0; it < 40; it++)
+    {
+        /* black: optical black columns 16..239 */
+        int bsum = 0, bn = 0;
+        for (int y = cy - 16; y < cy + 16; y += 2)
+            for (int x = 16; x < 240; x += 8)
+            {
+                bsum += rp_px14(ptr, pitch, x, y);
+                bn++;
+            }
+        int black = bn ? bsum / bn : 0;
+
+        /* 32x32 box at centre, all four Bayer channels */
+        int sum = 0, n = 0, mx = 0;
+        for (int y = cy - 16; y < cy + 16; y++)
+            for (int x = cx - 16; x < cx + 16; x++)
+            {
+                int v = rp_px14(ptr, pitch, x, y);
+                sum += v; n++;
+                if (v > mx) mx = v;
+            }
+        int avg = n ? sum / n : 0;
+        NotifyBox(400, "RAW centre: avg %d max %d black %d (sig %d)",
+                  avg, mx, black, avg - black);
+        if (f && (it % 5) == 0)
+            my_fprintf(f, "spot: ctr=%X avg=%d max=%d black=%d\n", rp_ctr(), avg, mx, black);
+        rp_wait_frame(100);
+        msleep(150);
+    }
+
+out:
+    rp_lv_raw_stop(f);
+    if (f) FIO_CloseFile(f);
+    rp_busy = 0;
+}
+
 static void rp_dumpf(void)
 {
     /* Canon's own debug-log dump to card; recommended on the ML forum
@@ -316,6 +533,22 @@ static struct menu_entry rp_menu[] = {
                 .icon_type = IT_ACTION,
                 .help   = "In LiveView: copies RAM at ptr from 0xD1C8 to ML/LOGS/RAWBUF.BIN.",
                 .help2  = "Max 8 MB. Refuses if the pointer is not a RAM address.",
+            },
+            {
+                .name   = "Snapshot full raw frame",
+                .priv   = rp_snapshot,
+                .select = run_in_separate_task,
+                .icon_type = IT_ACTION,
+                .help   = "Turns raw stream on, copies one whole frame to RAM, saves",
+                .help2  = "ML/LOGS/RAWFRM.BIN (~13 MB) and logs timing.",
+            },
+            {
+                .name   = "Raw spotmeter (10 s)",
+                .priv   = rp_spotmeter,
+                .select = run_in_separate_task,
+                .icon_type = IT_ACTION,
+                .help   = "Turns raw stream on and shows live raw levels of the",
+                .help2  = "centre for ~10 s. Point at bright/dark things.",
             },
             {
                 .name   = "Dump Canon debug log",
