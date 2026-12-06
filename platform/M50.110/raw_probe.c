@@ -2650,7 +2650,7 @@ static void cx_tr_dump(void)
     int n = cx_tr_n;
     cx_log("trace ring: %d entries (1 algsmgr task entry, 2 RscMgr request, 3 RscMgr got type 0x47, CBR counted separately)", n);
     for (int i = 0; i < n && i < CX_TR_N; i++)
-        cx_log("  t=%7u id %u a %08X b %08X c %08X | x %08X y %08X z %08X | lr %08X", cx_tr[i][0], cx_tr[i][1], cx_tr[i][2],
+        cx_log("  t=%7d id %d a %08X b %08X c %08X | x %08X y %08X z %08X | lr %08X", cx_tr[i][0], cx_tr[i][1], cx_tr[i][2],
                cx_tr[i][3], cx_tr[i][4], cx_tr[i][5], cx_tr[i][6], cx_tr[i][7], cx_tr[i][8]);
 }
 
@@ -2774,18 +2774,166 @@ struct cx_fhdr      /* same layout as the EOS R port's CRXTEST.BIN header, pack[
     uint32_t entry_size[64];
 };
 
+/* v25: one StartEncode with the 2.5 s / self-answer / 5.5 s logic. Returns 0 = callback came, 1 = timeout, 2 = StartEncode failed */
+static int cx_run(uint32_t mgr, uint32_t *desc, const char *tag, uint32_t *ms)
+{
+    cx_sem = create_named_semaphore("crx_probe", 0);    /* fresh each run (a late callback of an earlier run can't leak in) */
+    cx_cb_n = 0; cx_cb_a1 = cx_cb_a2 = 0;
+    int tr0 = cx_tr_n, cb0 = cx_inj_calls;
+    cx_log("[%s] StartEncode desc: type %d %dx%d bpp %d addr %08X line %d", tag, desc[0], desc[1], desc[2], desc[5], desc[6], desc[7]);
+    uint32_t te = get_ms_clock();
+    int rc = CX_START(desc, 1, cx_cb, (void *)0x4D35);
+    cx_log("[%s] StartEncode returned %d", tag, rc);
+    if (rc & 1) return 2;
+    int to = take_semaphore(cx_sem, 2500);
+    if (to && cx_inj_calls == cb0)
+    {   /* Canon's resource manager queued the request and did not answer: answer it ourselves, exactly once, if it was seen */
+        cx_log("[%s] no resource answer after %d ms", tag, (int)(get_ms_clock() - te));
+        cx_tr_dump();
+        cx_tab_dump(mgr, "at 2.5 s");
+        uint32_t rq_cbr = 0, rq_ctx = 0; int rq = 0;
+        for (int i = tr0; i < cx_tr_n && i < CX_TR_N; i++) if (cx_tr[i][1] == 2) { rq++; rq_cbr = cx_tr[i][2]; rq_ctx = cx_tr[i][3]; }
+        cx_log("[%s] requests seen at E0571970: %d (cbr1 %08X ctx %08X)", tag, rq, rq_cbr, rq_ctx);
+        if (rq == 1 && rq_ctx == mgr && (rq_cbr & ~1u) == CX_A_CBR)
+        {
+            static uint32_t tab[0x248 / 4];
+            memset(tab, 0, sizeof(tab));
+            tab[0x000 / 4] = cx_inj_lo; tab[0x090 / 4] = cx_inj_hi; tab[0x120 / 4] = cx_inj_size; tab[0x1B0 / 4] = 0;
+            tab[0x240 / 4] = 1; tab[0x244 / 4] = 1;
+            cx_log("[%s] answering the request ourselves (CBR %08X, ctx %08X, our 2 regions)", tag, rq_cbr, rq_ctx);
+            ((void (*)(uint32_t, uint32_t *))rq_cbr)(rq_ctx, tab);
+            cx_log("[%s] CBR returned; waiting for the encoder (5.5 s)", tag);
+        }
+        else cx_log("[%s] not answering: request not seen exactly once with the expected callback/context", tag);
+        to = take_semaphore(cx_sem, 5500);
+    }
+    *ms = get_ms_clock() - te;
+    cx_log("[%s] cb count %d ctx %X a1 %08X a2 %08X, counters %d/%d, %d ms%s", tag, cx_cb_n, cx_cb_ctx, cx_cb_a1, cx_cb_a2,
+           MEM(mgr + CX_F_CNT0), MEM(mgr + CX_F_CNT1), *ms, to ? " TIMEOUT" : "");
+    return to ? 1 : 0;
+}
+
+/* read the result of one encode, save it, free it. Returns the compressed total in *total (0 if nothing usable).
+ * Always saves what the encoder wrote when it is sane (<= 2 x region size), even if it is bigger than the raw frame. */
+static int cx_collect(uint32_t mgr, const char *tag, const char *encfile, const char *lofile, const char *hifile,
+                      uint32_t w, uint32_t h, uint32_t pitch, uint32_t addr, uint32_t frozen, uint32_t enc_ms, uint32_t *total_out, char *why, int whyn)
+{
+    *total_out = 0;
+    uint32_t sig = MEM(mgr);
+    uint32_t hd = cx_handle_from(cx_cb_a1, sig);
+    if (!hd) { snprintf(why, whyn, "callback gave no handle (a1 %08X)", cx_cb_a1); return -1; }
+    cx_log("[%s] handle %08X: %08X %08X %08X %08X %08X %08X %08X %08X %08X", tag, hd, MEM(hd), MEM(hd + 4), MEM(hd + 8),
+           MEM(hd + 12), MEM(hd + 16), MEM(hd + 20), MEM(hd + 24), MEM(hd + 28), MEM(hd + 32));
+    uint32_t ha = 0, hs = 0, n = 0, *ea = 0, *es = 0;
+    int r1 = CX_HDR(hd, &ha, &hs);
+    int r2 = CX_RING(hd, &n, &ea, &es);
+    cx_log("[%s] GetMainHeader %d: addr %08X size %d | GetRingList %d: %d entries, tables %08X %08X", tag, r1, ha, hs, r2, n, (uint32_t)ea, (uint32_t)es);
+    int sane = !r1 && !r2 && n && n <= 64 && hs && hs <= 4096 && rp_valid_ram_ptr((uint32_t)ea) && rp_valid_ram_ptr((uint32_t)es);
+    if (!sane) snprintf(why, whyn, "no usable data (hdr %d ring %d n %d)", r1, r2, n);
+    uint32_t total = 0;
+    int wr_ok = 1;
+    if (sane)
+    {
+        for (int k = 0; k < 2; k++)
+        {   /* where did the compressed bytes land? last non-zero 4 KB block in each of our regions */
+            const uint8_t *r = (const uint8_t *)(k ? cx_inj_hi : cx_inj_lo);
+            int last = -1;
+            for (int b = CX_OUT_BYTES / 4096 - 1; b >= 0 && last < 0; b--)
+                for (int i = 0; i < 4096; i += 4) if (*(const uint32_t *)(r + b * 4096 + i)) { last = b; break; }
+            cx_log("[%s] output region %s: data up to ~%d KB, first words %08X %08X", tag, k ? "upper" : "lower", (last + 1) * 4,
+                   *(const uint32_t *)r, *(const uint32_t *)(r + 4));
+            if (last >= 0)
+            {
+                FILE *rf = FIO_CreateFile(k ? hifile : lofile);
+                if (rf) { FIO_WriteFile(rf, (void *)r, (last + 1) * 4096); FIO_CloseFile(rf); }
+            }
+        }
+        int bad = 0;
+        for (uint32_t i = 0; i < n; i++)
+        {
+            cx_log("[%s]   entry %d: addr %08X size %d%s", tag, i, ea[i], es[i], es[i] ? "" : " (empty)");
+            if (es[i] > CX_OUT_BYTES) bad = 1;
+            total += es[i];
+        }
+        cx_log("[%s] main header via CPU alias %08X: %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X", tag, cx_cpu(ha),
+               MEM(cx_cpu(ha)), MEM(cx_cpu(ha) + 4), MEM(cx_cpu(ha) + 8), MEM(cx_cpu(ha) + 12), MEM(cx_cpu(ha) + 16), MEM(cx_cpu(ha) + 20),
+               MEM(cx_cpu(ha) + 24), MEM(cx_cpu(ha) + 28), MEM(cx_cpu(ha) + 32), MEM(cx_cpu(ha) + 36), MEM(cx_cpu(ha) + 40),
+               MEM(cx_cpu(ha) + 44), MEM(cx_cpu(ha) + 48));
+        if (bad || total > 2 * CX_OUT_BYTES) { snprintf(why, whyn, "sizes implausible (total %d): not saved", total); sane = 0; }
+        else
+        {
+            static struct cx_fhdr H;
+            memset(&H, 0, sizeof(H));
+            memcpy(H.magic, "CRX1", 4);
+            H.hdr_size = sizeof(H); H.w = w; H.h = h; H.bpp = 14; H.pitch = pitch; H.addr = addr;
+            H.frozen = frozen; H.enc_ms = enc_ms; H.main_hdr_size = hs; H.n_entries = n;
+            for (uint32_t i = 0; i < n; i++) H.entry_size[i] = es[i];
+            FILE *o = FIO_CreateFile(encfile);
+            if (o)
+            {
+                FIO_WriteFile(o, &H, sizeof(H));
+                FIO_WriteFile(o, (void *)cx_cpu(ha), hs);
+                for (uint32_t i = 0; i < n && wr_ok; i++) if (es[i])
+                {
+                    uint32_t ec = cx_cpu(ea[i]);
+                    int ours = (ec >= cx_inj_lo && ec + es[i] <= cx_inj_lo + CX_OUT_BYTES) || (ec >= cx_inj_hi && ec + es[i] <= cx_inj_hi + CX_OUT_BYTES);
+                    int wr = FIO_WriteFile(o, ours ? (void *)ec : (void *)ea[i], es[i]);
+                    if (!ours) cx_log("[%s]   entry %d is not inside our regions (%08X): written by raw address", tag, i, ea[i]);
+                    if (wr != (int)es[i]) { wr_ok = 0; cx_log("[%s]   entry %d short write %d of %d", tag, i, wr, es[i]); }
+                }
+                FIO_CloseFile(o);
+                cx_log("[%s] saved %s (%s)", tag, encfile, wr_ok ? "complete" : "SHORT");
+            }
+            else { cx_log("[%s] cannot create %s", tag, encfile); wr_ok = 0; }
+        }
+    }
+    {
+        int rf = CX_FREE(hd, 0, 0);
+        cx_log("[%s] FreeEncBuffer %d", tag, rf);
+        uint64_t tf = get_us_clock();
+        while ((MEM(mgr + CX_F_CNT0) || MEM(mgr + CX_F_CNT1)) && get_us_clock() - tf < 500000) msleep(2);
+        cx_log("[%s] counters after free %d/%d (%d us)", tag, MEM(mgr + CX_F_CNT0), MEM(mgr + CX_F_CNT1), (int)(get_us_clock() - tf));
+        msleep(300);
+    }
+    if (!sane) return -2;
+    *total_out = total + hs;
+    if (!wr_ok) snprintf(why, whyn, "saved SHORT");
+    return 0;
+}
+
+/* packed 14-bit (Canon LiveView raw block layout) -> one 16-bit word per pixel, value unchanged (0..16383) */
+static void cx_unpack16(uint32_t src, uint32_t pitch, uint32_t w, uint32_t h, uint16_t *dst)
+{
+    for (uint32_t y = 0; y < h; y++)
+    {
+        const struct raw_pixblock *p = (const struct raw_pixblock *)(src + y * pitch);
+        uint16_t *d = dst + y * w;
+        for (uint32_t x = 0; x < w; x += 8, p++, d += 8)
+        {
+            d[0] = p->a;
+            d[1] = p->b_lo | (p->b_hi << 12);
+            d[2] = p->c_lo | (p->c_hi << 10);
+            d[3] = p->d_lo | (p->d_hi << 8);
+            d[4] = p->e_lo | (p->e_hi << 6);
+            d[5] = p->f_lo | (p->f_hi << 4);
+            d[6] = p->g_lo | (p->g_hi << 2);
+            d[7] = p->h;
+        }
+    }
+}
+
 static void cx_encode_one(void)
 {
     if (rp_busy) return;
     rp_busy = 1;
     uint32_t t0 = get_ms_clock();
-    cx_log("==== v24 CRX encode ONE frame, build %s, lv=%d movie=%d allow=%d", build_version, lv, is_movie_mode(), cx_allow);
+    cx_log("==== v25 CRX encode ONE frame, build %s, lv=%d movie=%d allow=%d", build_version, lv, is_movie_mode(), cx_allow);
     FILE *f = 0;
     int raw_started = 0, rd_started = 0, leak = 0, flag_touched = 0;
     uint32_t mgr = 0;
     void *ob_lo = 0, *ob_hi = 0;            /* v22: our own encoder output regions (never freed once algsmgr has seen them) */
     int ob_used = 0;
-    char res[64] = "not run";
+    char res[96] = "BUG: exited without a reason (see CRXPRB.LOG)";
 
     if (!cx_allow) { snprintf(res, sizeof(res), "switch 'CRX probe: allow encoder' ON first"); goto out; }
     if (RECORDING) { snprintf(res, sizeof(res), "stop recording first"); goto out; }
@@ -2852,151 +3000,70 @@ static void cx_encode_one(void)
     cx_inj_armed = 1;
     ob_used = 1;
 
-    cx_sem = create_named_semaphore("crx_probe", 0);    /* fresh each run (a late callback of a timed-out run can't leak in) */
-    cx_cb_n = 0; cx_cb_a1 = cx_cb_a2 = 0;
-    uint32_t desc[11] = { 0, w, h, 0, 0, 14, rp_rd_val(0), w, 0, 0, 0 };   /* type 0 = lossless CR3, 14-bit */
-    cx_log("StartEncode desc: type 0 %dx%d 14-bit addr %08X line %d", w, h, desc[6], w);
-    uint32_t te = get_ms_clock();
-    int rc = CX_START(desc, 1, cx_cb, (void *)0x4D35);
-    cx_log("StartEncode returned %d", rc);
-    if (rc & 1) { snprintf(res, sizeof(res), "StartEncode failed %d", rc); goto out; }
-    int to = take_semaphore(cx_sem, 2500);
-    int manual = 0;
-    if (to && cx_inj_calls == 0)
-    {   /* v23: nothing came back from Canon's resource manager. Show what the hooks saw, then (only if algsmgr really sent
-         * its request) answer it ourselves through the very CBR Canon would have called, with our two regions. */
-        cx_log("no resource answer after %d ms: look at what the hooks and the objects show", (int)(get_ms_clock() - te));
-        cx_tr_dump();
-        cx_tab_dump(mgr, "at 2.5 s");
-        cx_rsc_dump();
-        uint32_t rq_cbr = 0, rq_ctx = 0; int rq = 0;
-        for (int i = 0; i < cx_tr_n && i < CX_TR_N; i++) if (cx_tr[i][1] == 2) { rq++; rq_cbr = cx_tr[i][2]; rq_ctx = cx_tr[i][3]; }
-        cx_log("requests seen at E0571970: %d (cbr1 %08X ctx %08X; expected cbr1 %08X ctx %08X)", rq, rq_cbr, rq_ctx, CX_A_CBR | 1, mgr);
-        if (rq == 1 && rq_ctx == mgr && (rq_cbr & ~1u) == CX_A_CBR)
-        {
-            static uint32_t tab[0x248 / 4];
-            memset(tab, 0, sizeof(tab));
-            tab[0x000 / 4] = olo; tab[0x090 / 4] = ohi; tab[0x120 / 4] = CX_OUT_BYTES; tab[0x1B0 / 4] = 0;
-            tab[0x240 / 4] = 1; tab[0x244 / 4] = 1;
-            cx_log("answering the request ourselves: CBR %08X(ctx %08X, table with our 2 regions)", rq_cbr, rq_ctx);
-            ((void (*)(uint32_t, uint32_t *))rq_cbr)(rq_ctx, tab);
-            manual = 1;
-            cx_log("CBR returned; waiting for the encoder (5.5 s)");
-        }
-        else cx_log("not answering: request not seen exactly once with the expected callback/context");
-        to = take_semaphore(cx_sem, 5500);
-    }
-    uint32_t enc_ms = get_ms_clock() - te;
-    cx_tr_dump();
-    cx_rsc_dump();
-    cx_log("manual answer given: %d", manual);
-    cx_log("resource CBR: called %d times, table count seen %d (first entry %08X %08X %08X %08X), our table used %d times",
-           cx_inj_calls, cx_inj_seen_cnt, cx_inj_seen_e0[0], cx_inj_seen_e0[1], cx_inj_seen_e0[2], cx_inj_seen_e0[3], cx_inj_hit);
-    cx_tab_dump(mgr, "after");
-    cx_log("after encode: cb count %d ctx %X a1 %08X a2 %08X, flag %d, counters %d/%d, %d ms%s",
-           cx_cb_n, cx_cb_ctx, cx_cb_a1, cx_cb_a2, MEM(mgr + CX_F_INIT), MEM(mgr + CX_F_CNT0), MEM(mgr + CX_F_CNT1),
-           enc_ms, to ? " TIMEOUT" : "");
-    if (to)
+    uint32_t desc[11] = { 0, w, h, 0, 0, 14, rp_rd_val(0), w, 0, 0, 0 };   /* type 0 = lossless CR3, 14-bit; line in pixels */
+    uint32_t enc_ms = 0, total = 0;
+    char why[64] = "";
+    int rr = cx_run(mgr, desc, "A packed", &enc_ms);
+    cx_tab_dump(mgr, "after A");
+    if (rr == 2) { snprintf(res, sizeof(res), "StartEncode failed"); goto out; }
+    if (rr == 1)
     {
         leak = 1;
-        snprintf(res, sizeof(res), "TIMEOUT 8 s - restart the camera");
-        cx_log("TIMEOUT: algsmgr may be waiting for output memory. Restart the camera before taking photos.");
+        snprintf(res, sizeof(res), "TIMEOUT: no callback after answering, restart the camera");
+        cx_tr_dump(); cx_rsc_dump();
         goto out;
     }
-    uint32_t sig = MEM(mgr);
-    uint32_t hd = cx_handle_from(cx_cb_a1, sig);
-    if (!hd) { snprintf(res, sizeof(res), "callback gave no handle (a1 %08X)", cx_cb_a1); leak = 1; goto out; }
-    cx_log("handle %08X: %08X %08X %08X %08X %08X %08X %08X %08X %08X", hd, MEM(hd), MEM(hd + 4), MEM(hd + 8),
-           MEM(hd + 12), MEM(hd + 16), MEM(hd + 20), MEM(hd + 24), MEM(hd + 28), MEM(hd + 32));
-
-    uint32_t ha = 0, hs = 0, n = 0, *ea = 0, *es = 0;
-    int r1 = CX_HDR(hd, &ha, &hs);
-    int r2 = CX_RING(hd, &n, &ea, &es);
-    cx_log("GetMainHeader %d: addr %08X size %d | GetRingList %d: %d entries, tables %08X %08X", r1, ha, hs, r2, n, (uint32_t)ea, (uint32_t)es);
-    uint32_t total = 0;
-    if (ob_used)
-    {   /* where did the compressed bytes land? last non-zero 4 KB block in each region (read through the CPU alias) */
-        for (int k = 0; k < 2; k++)
-        {
-            const uint8_t *r = (const uint8_t *)(k ? cx_inj_hi : cx_inj_lo);
-            int last = -1;
-            for (int b = CX_OUT_BYTES / 4096 - 1; b >= 0 && last < 0; b--)
-                for (int i = 0; i < 4096; i += 4) if (*(const uint32_t *)(r + b * 4096 + i)) { last = b; break; }
-            cx_log("output region %s: data up to ~%d KB, first words %08X %08X", k ? "upper" : "lower", (last + 1) * 4,
-                   *(const uint32_t *)r, *(const uint32_t *)(r + 4));
-            if (last >= 0)
-            {   /* keep what the encoder wrote, whatever the ring list says (for the PC checker) */
-                FILE *rf = FIO_CreateFile(k ? "ML/LOGS/CRXHI.BIN" : "ML/LOGS/CRXLO.BIN");
-                if (rf) { FIO_WriteFile(rf, (void *)r, (last + 1) * 4096); FIO_CloseFile(rf); }
-            }
-        }
-    }
-    if (!r1 && !r2 && n && n <= 64 && hs && hs <= 4096 && rp_valid_ram_ptr((uint32_t)ea) && rp_valid_ram_ptr((uint32_t)es))
     {
-        int bad = 0;
-        for (uint32_t i = 0; i < n; i++)
-        {
-            cx_log("  entry %d: addr %08X size %d%s", i, ea[i], es[i], es[i] ? "" : " (empty)");
-            if (es[i] > 16u * 1024 * 1024) bad = 1;
-            if (es[i]) cx_log("    first word via CPU alias %08X = %08X", cx_cpu(ea[i]), MEM(cx_cpu(ea[i])));
-            total += es[i];
+        int cr = cx_collect(mgr, "A packed", CX_ENC_FILE, "ML/LOGS/CRXLO.BIN", "ML/LOGS/CRXHI.BIN", w, h, pitch, desc[6], frozen, enc_ms, &total, why, sizeof(why));
+        {   /* keep the exact frame that was encoded, for offline checking */
+            FILE *o = FIO_CreateFile(CX_RAW_FILE);
+            if (o) { int wr = FIO_WriteFile(o, (void *)b0, rawbytes); cx_log("wrote raw frame: %d of %d", wr, rawbytes); FIO_CloseFile(o); }
         }
-        cx_log("main header via CPU alias %08X: %08X %08X %08X %08X %08X %08X %08X %08X", cx_cpu(ha),
-               MEM(cx_cpu(ha)), MEM(cx_cpu(ha) + 4), MEM(cx_cpu(ha) + 8), MEM(cx_cpu(ha) + 12),
-               MEM(cx_cpu(ha) + 16), MEM(cx_cpu(ha) + 20), MEM(cx_cpu(ha) + 24), MEM(cx_cpu(ha) + 28));
-        if (bad || total > rawbytes) { cx_log("sizes implausible (total %d, raw %d): not saving", total, rawbytes); }
-        else
-        {
-            static struct cx_fhdr H;
-            memset(&H, 0, sizeof(H));
-            memcpy(H.magic, "CRX1", 4);
-            H.hdr_size = sizeof(H); H.w = w; H.h = h; H.bpp = 14; H.pitch = pitch; H.addr = desc[6];
-            H.frozen = frozen; H.enc_ms = enc_ms; H.main_hdr_size = hs; H.n_entries = n;
-            for (uint32_t i = 0; i < n; i++) H.entry_size[i] = es[i];
-            FILE *o = FIO_CreateFile(CX_ENC_FILE);
-            int wr_ok = 1;
-            if (o)
+        uint32_t s4 = cx_sum(b0, pitch, h);
+        cx_log("frame unchanged after encode: %s", s4 == s1 ? "yes" : "NO");
+        if (cr) { snprintf(res, sizeof(res), "A: %s", why[0] ? why : "collect failed"); leak = (cr == -1); goto out; }
+        uint32_t bpp100 = (uint32_t)((uint64_t)total * 800 / (w * h));
+        cx_log("A packed: compressed %d B (%d.%02d bits/px) vs raw %d B (14 bit packed = 14.00 bits/px)", total, bpp100 / 100, bpp100 % 100, rawbytes);
+        snprintf(res, sizeof(res), "A packed: %d.%02d bpp in %d ms", bpp100 / 100, bpp100 % 100, enc_ms);
+        if (total * 10 > rawbytes * 7)
+        {   /* barely compressed: the encoder probably read packed data as 16-bit words. Try once with one 16-bit word per pixel. */
+            cx_log("A did not compress (%d%% of raw): trial B feeds one 16-bit word per pixel", (int)((uint64_t)total * 100 / rawbytes));
+            void *ub = fio_malloc(w * h * 2 + 4096);
+            if (!ub) { cx_log("trial B: no memory for the 16-bit copy"); snprintf(res + strlen(res), sizeof(res) - strlen(res), "; B no memory"); }
+            else
             {
-                FIO_WriteFile(o, &H, sizeof(H));
-                FIO_WriteFile(o, (void *)cx_cpu(ha), hs);
-                for (uint32_t i = 0; i < n && wr_ok; i++) if (es[i])
+                uint32_t ua = ((uint32_t)UNCACHEABLE(ub) + 4095) & ~4095u;
+                cx_unpack16(b0, pitch, w, h, (uint16_t *)ua);
+                cx_log("trial B: 16-bit copy at %08X (first words %08X %08X)", ua, MEM(ua), MEM(ua + 4));
+                uint32_t descb[11] = { 0, w, h, 0, 0, 14, ua, w, 0, 0, 0 };
+                uint32_t ms_b = 0, tot_b = 0;
+                char whyb[64] = "";
+                msleep(100); MEM(mgr + CX_F_INIT) = 0;      /* encoder id 0 keeps its first configuration until this flag is cleared */
+                cx_log("trial B: encoder id 0 init flag cleared (re-init with the new input)");
+                int rb = cx_run(mgr, descb, "B 16-bit", &ms_b);
+                if (rb == 0)
                 {
-                    /* v22: entries inside our own regions are read through the CPU alias, others as Canon's stills code does */
-                    uint32_t ec = cx_cpu(ea[i]);
-                    int ours = ob_used && ((ec >= cx_inj_lo && ec + es[i] <= cx_inj_lo + CX_OUT_BYTES) ||
-                                           (ec >= cx_inj_hi && ec + es[i] <= cx_inj_hi + CX_OUT_BYTES));
-                    int wr = FIO_WriteFile(o, ours ? (void *)ec : (void *)ea[i], es[i]);
-                    if (!ours) cx_log("  entry %d is not inside our regions (%08X): written by raw address", i, ea[i]);
-                    cx_log("  wrote entry %d: %d of %d", i, wr, es[i]);
-                    if (wr != (int)es[i]) wr_ok = 0;
+                    int cb = cx_collect(mgr, "B 16-bit", "ML/LOGS/CRXENCB.BIN", "ML/LOGS/CRXLOB.BIN", "ML/LOGS/CRXHIB.BIN", w, h, w * 2, ua, frozen, ms_b, &tot_b, whyb, sizeof(whyb));
+                    if (!cb)
+                    {
+                        uint32_t bb = (uint32_t)((uint64_t)tot_b * 800 / (w * h));
+                        cx_log("B 16-bit: compressed %d B (%d.%02d bits/px)", tot_b, bb / 100, bb % 100);
+                        snprintf(res + strlen(res), sizeof(res) - strlen(res), "; B 16-bit: %d.%02d bpp", bb / 100, bb % 100);
+                    }
+                    else snprintf(res + strlen(res), sizeof(res) - strlen(res), "; B: %s", whyb[0] ? whyb : "collect failed");
                 }
-                FIO_CloseFile(o);
+                else
+                {
+                    leak = 1;
+                    snprintf(res + strlen(res), sizeof(res) - strlen(res), "; B %s", rb == 1 ? "TIMEOUT" : "start failed");
+                }
+                /* the 16-bit copy may still be referenced by the encoder after a timeout: never freed in that case */
+                if (rb == 0) fio_free(ub);
             }
-            else cx_log("cannot create %s", CX_ENC_FILE);
-            o = FIO_CreateFile(CX_RAW_FILE);
-            if (o)
-            {
-                int wr = FIO_WriteFile(o, (void *)b0, rawbytes);
-                cx_log("wrote raw frame: %d of %d", wr, rawbytes);
-                FIO_CloseFile(o);
-            }
-            uint32_t s4 = cx_sum(b0, pitch, h);
-            uint32_t bpp100 = (uint32_t)((uint64_t)(total + hs) * 800 / (w * h));
-            cx_log("saved: compressed %d B (%d.%02d bits/px) vs raw %d B; frame unchanged after encode: %s; entries written %s",
-                   total + hs, bpp100 / 100, bpp100 % 100, rawbytes, s4 == s1 ? "yes" : "NO", wr_ok ? "ok" : "SHORT");
-            snprintf(res, sizeof(res), "OK %d ms, %d.%02d bpp%s - restart the camera", enc_ms, bpp100 / 100, bpp100 % 100, wr_ok ? "" : " (short write)");
         }
+        snprintf(res + strlen(res), sizeof(res) - strlen(res), " - restart the camera");
     }
-    else snprintf(res, sizeof(res), "no usable data (hdr %d ring %d n %d)", r1, r2, n);
-
-    {
-        int rf = CX_FREE(hd, 0, 0);
-        cx_log("FreeEncBuffer %d", rf);
-        uint64_t tf = get_us_clock();
-        while ((MEM(mgr + CX_F_CNT0) || MEM(mgr + CX_F_CNT1)) && get_us_clock() - tf < 500000) msleep(2);
-        cx_log("counters after free %d/%d (%d us)", MEM(mgr + CX_F_CNT0), MEM(mgr + CX_F_CNT1), (int)(get_us_clock() - tf));
-        msleep(300);
-    }
+    cx_tr_dump();
 
 out:
     cx_hook_remove();
