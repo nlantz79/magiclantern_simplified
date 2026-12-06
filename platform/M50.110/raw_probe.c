@@ -2607,16 +2607,6 @@ static void cx_hook_remove(void)
     cx_hook_on = 0;
 }
 
-static void cx_rsc_dump(void)
-{   /* read-only: Canon's RscMgr globals (addresses found by the dispatcher/request code) */
-    uint32_t g1 = MEM(0x653C), g2 = MEM(0x51CC);
-    cx_log("RscMgr globals: [0x653C] = %08X, [0x51CC] = %08X", g1, g2);
-    if (rp_valid_ram_ptr(g1))
-        cx_log("  obj1: %08X %08X %08X %08X | +0x150: %08X %08X", MEM(g1), MEM(g1 + 4), MEM(g1 + 8), MEM(g1 + 12), MEM(g1 + 0x150), MEM(g1 + 0x154));
-    if (rp_valid_ram_ptr(g2))
-        cx_log("  obj2: %08X %08X %08X %08X %08X %08X", MEM(g2), MEM(g2 + 4), MEM(g2 + 8), MEM(g2 + 12), MEM(g2 + 16), MEM(g2 + 20));
-}
-
 static void cx_tr_dump(void)
 {
     int n = cx_tr_n;
@@ -3018,7 +3008,7 @@ static void cx_encode_one(void)
     cx_inj_hit = cx_inj_calls = 0; cx_inj_seen_cnt = 0xFFFF;
     int hr = cx_hook_install();
     cx_log("output regions: lower %08X upper %08X size %08X (zeroed); CBR hook %s (%d)", olo, ohi, CX_OUT_BYTES, hr ? "FAILED" : "installed", hr);
-    if (hr) { snprintf(res, sizeof(res), "CBR hook not installed (%d)%s, encoder NOT called", hr, (hr & 0x800) ? ": ROM patch pages used up, restart the camera" : ""); goto out; }
+    if (hr) { snprintf(res, sizeof(res), "CBR hook not installed (%d)%s, encoder NOT called", hr, (hr & 0x800) ? " (pages used up: restart)" : ""); goto out; }
     cx_inj_armed = 1;
     ob_used = 1;
 
@@ -3041,7 +3031,7 @@ static void cx_encode_one(void)
     {
         leak = 1;
         snprintf(res, sizeof(res), "TIMEOUT: no callback after answering, restart the camera");
-        cx_tr_dump(); cx_rsc_dump();
+        cx_tr_dump();
         goto out;
     }
     {
