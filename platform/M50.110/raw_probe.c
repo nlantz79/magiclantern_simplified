@@ -47,6 +47,7 @@
 #include <tasks.h>
 #include <tskmon.h>
 #include <patch.h>
+#include "patch_mmu.h"
 #include <edmac.h>
 #include "fps-engio_per_cam.h"     /* Bilal Fakhouri: FPS timer registers (850c229b5) */
 
@@ -2601,9 +2602,26 @@ static int cx_hook_install(void)
     cx_tr_n = 0;
     for (int i = 0; i < CX_NHOOKS; i++)
         if (convert_f_patch_to_patch(&fp[i], &cx_hook_patch[i], cx_hook_code[i])) return -1;
-    int r = apply_patches(cx_hook_patch, CX_NHOOKS);
-    if (r == E_PATCH_OK) cx_hook_on = 1;
-    return r == E_PATCH_OK ? 0 : r;
+    /* v24: one at a time, each logged BEFORE it is applied (the log is append/close per line, so it shows how far we got) */
+    cx_log("MMU remap pool: %d pages, %d L2 tables, backing RAM %08X, L1 %08X",
+           global_mmu_conf.max_64k_pages_remapped, global_mmu_conf.max_L2_tables, (uint32_t)global_mmu_conf.phys_mem_pages,
+           (uint32_t)global_mmu_conf.L1_table);
+    int done = 0;
+    for (int i = 0; i < CX_NHOOKS; i++)
+    {
+        cx_log("  applying hook %d at %08X (%s)...", i, fp[i].patch_addr, fp[i].description);
+        int r = apply_patches(&cx_hook_patch[i], 1);
+        cx_log("  hook %d result %d", i, r);
+        if (r != E_PATCH_OK)
+        {
+            while (--i >= 0) unpatch_memory(fp[i].patch_addr);
+            cx_hook_on = 0;
+            return r ? r : -2;
+        }
+        done++;
+        cx_hook_on = 1;
+    }
+    return 0;
 }
 
 static void cx_hook_remove(void)
@@ -2761,7 +2779,7 @@ static void cx_encode_one(void)
     if (rp_busy) return;
     rp_busy = 1;
     uint32_t t0 = get_ms_clock();
-    cx_log("==== v23 CRX encode ONE frame, build %s, lv=%d movie=%d allow=%d", build_version, lv, is_movie_mode(), cx_allow);
+    cx_log("==== v24 CRX encode ONE frame, build %s, lv=%d movie=%d allow=%d", build_version, lv, is_movie_mode(), cx_allow);
     FILE *f = 0;
     int raw_started = 0, rd_started = 0, leak = 0, flag_touched = 0;
     uint32_t mgr = 0;

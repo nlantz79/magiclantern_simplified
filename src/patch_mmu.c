@@ -42,9 +42,10 @@
 #ifndef M50_MMU_EXTRA_PAGES
 #define M50_MMU_EXTRA_PAGES 0   /* more 64 kB remap pages = more simultaneous ROM patches in distinct 64 kB ranges */
 #endif
-static uint8_t generic_mmu_space[MMU_PAGE_SIZE * (1 + M50_MMU_EXTRA_PAGES) + MMU_L1_TABLE_SIZE
-                                 + 0x300 + MMU_L2_TABLE_SIZE
-                                 + sizeof(struct mmu_L2_page_info)]
+/* Every extra remap page also needs its own L2 table (0x400) and tracking struct. v23/8_CRX was built without
+ * those: L2 tables 1 and 2 landed past the end of this array and overwrote bss -> camera froze at the first patch. */
+static uint8_t generic_mmu_space[(MMU_PAGE_SIZE + MMU_L2_TABLE_SIZE + sizeof(struct mmu_L2_page_info)) * (1 + M50_MMU_EXTRA_PAGES)
+                                 + MMU_L1_TABLE_SIZE + 0x300]
                MMU_SPACE_SECTION
                __attribute__((aligned(0x10000)));
 #endif
