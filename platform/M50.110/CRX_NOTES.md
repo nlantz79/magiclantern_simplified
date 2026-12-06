@@ -97,3 +97,13 @@ counters 0/0, EncBufNum (mgr+0x394/+0x398) 0/0 before and after.
 - Trace hooks (record only): E024BBA4, E0571974, E051FADA(type 0x47), plus the CBR. Needs 3 remap pages ->
   `M50_MMU_EXTRA_PAGES=2` (CRX build only): `_bss_end` 0x16db00, reserve 0x91290, Canon keeps 0x83690.
 - If no CBR within 2.5 s and exactly one request was seen, the probe calls the CBR itself with our two regions.
+
+### v23 (8_CRX_trace_answer_1d5b75947) froze the camera - root cause found (probe27)
+- CRXPRB.LOG (appended after probe26's text) ends right after "before: mgr state" of the v23 run: nothing after, so the freeze is
+  inside the step that ends with "output regions ... CBR hook installed" = cx_hook_install(), i.e. before StartEncode.
+  No trace hook, self-answer or encoder activity ever ran. (Log is written open/append/close per line, so it is not truncated.)
+- Cause: `M50_MMU_EXTRA_PAGES=2` only enlarged the remap pages. The MMU pool needs one 0x400 L2 table and one struct per page too.
+  With 3 pages, L2 tables 1 and 2 (0x165000..0x165800) were outside `generic_mmu_space` and overwrote bss (console buffers etc.).
+  The first patch (page 0) is fine, the second distinct 1 MB section used L2 table 1 -> corruption -> freeze.
+- Fix (v24, 4d625566d): space = (0x10000 + 0x400 + sizeof(info)) * pages + L1 + 0x300; hooks applied one at a time, each logged before.
+  `_bss_end` 0x16e300 (reserve 0x92A90, Canon keeps 0x81E90, minimum 0x80010).
