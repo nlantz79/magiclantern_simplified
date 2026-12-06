@@ -2559,17 +2559,7 @@ void __attribute__((noinline, naked, aligned(4))) cx_hook_1(void)
         "ldr pc, =0xE024BBAD\n"
         ".ltorg\n");
 }
-/* 2: E0571974: mov r5,r0; mov.w r6,#0x140; mov sb,r2  -> E057197C */
-void __attribute__((noinline, naked, aligned(4))) cx_hook_2(void)
-{
-    asm volatile(CX_TRAMP_HEAD(2)
-        ".inst.n 0x4605\n"
-        ".inst.w 0xF44F76A0\n"
-        ".inst.n 0x4691\n"
-        "ldr pc, =0xE057197D\n"
-        ".ltorg\n");
-}
-#define CX_NHOOKS 3
+#define CX_NHOOKS 2
 static struct patch cx_hook_patch[CX_NHOOKS];
 static uint8_t cx_hook_code[CX_NHOOKS][8];
 static int cx_hook_on;
@@ -2581,8 +2571,6 @@ static int cx_hook_install(void)
           .target_function_addr = (uint32_t)cx_cbr_hook, .description = "algsmgr resource CBR" },
         { .patch_addr = 0xE024BBA4, .orig_content = { 0x2D, 0xE9, 0xF0, 0x43, 0x0E, 0x46, 0x87, 0xB0 },
           .target_function_addr = (uint32_t)cx_hook_1, .description = "algsmgrStartEncode (task side) trace" },
-        { .patch_addr = 0xE0571974, .orig_content = { 0x05, 0x46, 0x4F, 0xF4, 0xA0, 0x76, 0x91, 0x46 },
-          .target_function_addr = (uint32_t)cx_hook_2, .description = "RscMgr request builder trace" },
     };
     memset(cx_hook_patch, 0, sizeof(cx_hook_patch));
     cx_tr_n = 0;
@@ -2616,7 +2604,6 @@ static void cx_hook_remove(void)
     cx_inj_armed = 0;
     unpatch_memory(CX_A_CBR);
     unpatch_memory(0xE024BBA4);
-    unpatch_memory(0xE0571974);
     cx_hook_on = 0;
 }
 
@@ -2776,9 +2763,11 @@ static int cx_run(uint32_t mgr, uint32_t *desc, const char *tag, uint32_t *ms)
         cx_log("[%s] no resource answer after %d ms", tag, (int)(get_ms_clock() - te));
         cx_tr_dump();
         cx_tab_dump(mgr, "at 2.5 s");
-        uint32_t rq_cbr = 0, rq_ctx = 0; int rq = 0;
-        for (int i = tr0; i < cx_tr_n && i < CX_TR_N; i++) if (cx_tr[i][1] == 2) { rq++; rq_cbr = cx_tr[i][2]; rq_ctx = cx_tr[i][3]; }
-        cx_log("[%s] requests seen at E0571970: %d (cbr1 %08X ctx %08X)", tag, rq, rq_cbr, rq_ctx);
+        /* hook 1 = algsmgr's task entered algsmgrStartEncode for THIS request (the request to Canon's resource manager is made
+         * right after, always with callback E024B757 and context = the manager: seen identical in every run since v24) */
+        uint32_t rq_cbr = CX_A_CBR | 1, rq_ctx = mgr; int rq = 0;
+        for (int i = tr0; i < cx_tr_n && i < CX_TR_N; i++) if (cx_tr[i][1] == 1 && cx_tr[i][2] == mgr) rq++;
+        cx_log("[%s] algsmgr task entries seen for this request: %d (callback %08X ctx %08X assumed)", tag, rq, rq_cbr, rq_ctx);
         if (rq == 1 && rq_ctx == mgr && (rq_cbr & ~1u) == CX_A_CBR)
         {
             static uint32_t tab[0x248 / 4];
@@ -3029,7 +3018,7 @@ static void cx_encode_one(void)
     cx_inj_hit = cx_inj_calls = 0; cx_inj_seen_cnt = 0xFFFF;
     int hr = cx_hook_install();
     cx_log("output regions: lower %08X upper %08X size %08X (zeroed); CBR hook %s (%d)", olo, ohi, CX_OUT_BYTES, hr ? "FAILED" : "installed", hr);
-    if (hr) { snprintf(res, sizeof(res), "CBR hook not installed (%d), encoder NOT called", hr); goto out; }
+    if (hr) { snprintf(res, sizeof(res), "CBR hook not installed (%d)%s, encoder NOT called", hr, (hr & 0x800) ? ": ROM patch pages used up, restart the camera" : ""); goto out; }
     cx_inj_armed = 1;
     ob_used = 1;
 
