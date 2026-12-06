@@ -130,3 +130,12 @@ counters 0/0, EncBufNum (mgr+0x394/+0x398) 0/0 before and after.
   it saw noise. Real frame entropy (left-neighbour residual per Bayer plane): ~4.4-4.8 bits.
 - v26 (11_CRX_v26_lsb14_fcac7e1e2): saves the original frame, repacks it in place to LSB-first 14-bit (block-for-block,
   14 bytes per 8 px; verified bit-exact on the probe29 frame on the PC), encodes once.
+
+### v26 (11_CRX_v26_lsb14_fcac7e1e2, probe30): REAL LOSSLESS COMPRESSION WORKS
+- Repacked frame (Canon raw_pixblock -> LSB-first 14-bit stream, in place, 943 ms with uncached CPU access) encoded to
+  1,791,852 B = 5.87 bits/px = 41% of the 4,269,552 B 14-bit frame; 4 plane entries of 441-454 KB.
+- CRXENC.BIN decoded with LibRaw's CRX decoder equals the original frame (taken from CRXRAW.BIN, Canon layout) on 100% of
+  pixels (0 mismatches). Frame range 0..5295, mean 2143.
+- Encode itself is fast: callback ~22 ms after our answer to the resource request (includes the answer call).
+- Next (v27, 12_CRX_v27_multiframe_721dea7fd): 12-frame live chain with per-stage timing (copy to cached RAM, repack in cached
+  RAM, copy to the frozen buffer, encode, free). Dispatcher trace hook dropped (2 MMU pages), res string no longer uses "%%".
