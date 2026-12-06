@@ -1017,7 +1017,8 @@ static void rp_rec_test(void)
             for (int y = 0; y < ch; y++)
             {
                 memcpy(dst + y * cpitch, (void *)(s + y * g.pitch), cpitch);
-                if ((y & 127) == 127) msleep(1);    /* let Canon tasks run */
+                /* no yields here: the cached copy should finish within one
+                 * LV frame (50 ms), which is what avoids tearing */
             }
         }
         else
@@ -1196,7 +1197,8 @@ static struct menu_entry rp_menu[] = {
                 .priv   = &rp_rec_cached,
                 .max    = 1,
                 .choices = CHOICES("Uncached", "Cached+flush"),
-                .help   = "Uncached: proven (DNG uses it). Cached+flush: experimental.",
+                .help2  = "should be much faster -> fewer drops, no tearing. Opt-in.",
+                .help   = "Uncached: proven, ~11 MB/s, frames torn. Cached+flush: experimental,",
             },
             {
                 .name   = "Start raw REC test",

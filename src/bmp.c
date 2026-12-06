@@ -197,6 +197,22 @@ void refresh_yuv_from_rgb(void)
     uint8_t *b = bmp_vram_indexed;
     uint32_t *rgb_data = NULL;
 
+#if defined(CONFIG_M50) && !defined(CONFIG_COMPOSITOR_XCM)
+    /* Nick's fork: M50 has no XCM/dedicated layer, ML draws into Canon's GUI
+     * MARV. If WINSYS swaps the MARV (as on R/SX740), follow it, but only if
+     * the new one has the same geometry; log every change (MENUEVT.LOG). */
+    {
+        extern void m50_mevt_log(char kind, int a, int b, int c);
+        struct MARV *cur = _rgb_vram_info;
+        if (cur != NULL && cur != rgb_vram_info)
+        {
+            int same = rgb_vram_info && cur->width == rgb_vram_info->width &&
+                       cur->height == rgb_vram_info->height && cur->bitmap_data;
+            m50_mevt_log(same ? 'V' : 'v', (int)cur, cur->width, cur->height);
+            if (same) rgb_vram_info = cur;
+        }
+    }
+#endif
     if (rgb_vram_info != NULL)
     {
         rgb_data = (uint32_t *)rgb_vram_info->bitmap_data;

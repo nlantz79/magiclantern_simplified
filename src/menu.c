@@ -213,7 +213,9 @@ static int redraw_flood_stop = 0;
 static struct { int t; char kind; int a, b, c; } mevt[MEVT_N];
 static volatile int mevt_head = 0, mevt_tail = 0, mevt_dropped = 0;
 static volatile int menu_close_reason = 0;
-static void mevt_log(char kind, int a, int b, int c)
+void m50_mevt_log(char kind, int a, int b, int c);
+static void mevt_log(char kind, int a, int b, int c) { m50_mevt_log(kind, a, b, c); }
+void m50_mevt_log(char kind, int a, int b, int c)
 {
     int h = mevt_head;
     if (h - mevt_tail >= MEVT_N) { mevt_dropped++; return; }
@@ -230,7 +232,8 @@ static void mevt_flush(void)
     while (mevt_tail != mevt_head)
     {
         int i = mevt_tail % MEVT_N;
-        my_fprintf(f, "%d %c %X %X %X\n", mevt[i].t, mevt[i].kind, mevt[i].a, mevt[i].b, mevt[i].c);
+        char k[2] = { mevt[i].kind, 0 };   /* not %c: ML's vsnprintf repeats it */
+        my_fprintf(f, "%d %s %X %X %X\n", mevt[i].t, k, mevt[i].a, mevt[i].b, mevt[i].c);
         mevt_tail++;
     }
     if (mevt_dropped) { my_fprintf(f, "dropped %d\n", mevt_dropped); mevt_dropped = 0; }
@@ -5830,10 +5833,17 @@ menu_task( void* unused )
         {
             /* log GUI mode / state changes while the menu is open */
             static int last_gm = -1, last_gs = -1;
+            static void *last_marv = 0;
+            extern struct MARV *_rgb_vram_info;
             if (menu_shown && (CURRENT_GUI_MODE != last_gm || gui_state != last_gs))
             {
                 last_gm = CURRENT_GUI_MODE; last_gs = gui_state;
                 mevt_log('S', last_gm, last_gs, lv);
+            }
+            if (menu_shown && (void *)_rgb_vram_info != last_marv)
+            {
+                last_marv = _rgb_vram_info;
+                mevt_log('M', (int)_rgb_vram_info, (int)rgb_vram_info, 0);
             }
             mevt_flush();
         }
