@@ -941,6 +941,7 @@ static uint32_t rp_stack_free_self(void);
 static uint32_t rp_rd_buf[RP_RD_MAXBUF];    /* (defined with the redirect code below) */
 static int rp_rd_n;
 static int rp_rec_zc_run;               /* v17: zero-copy active in this run */
+static volatile uint8_t rp_zc_q[8];     /* v18: redirect buffer index per queued frame (by slot) */
 static uint32_t rp_zc_off;              /* byte offset of the first written row */
 static void rp_rec_writer(void *unused)
 {
@@ -964,7 +965,7 @@ static void rp_rec_writer(void *unused)
              * 46-50 MB/s for the copy path. The header goes into the 512 B
              * just before the first row (row cy-1, outside the crop, or the
              * spare in front of the buffer); Canon rewrites it next pass. */
-            void *d = (void *)(rp_rd_buf[rp_rec_tail % rp_rd_n] + rp_zc_off - RP_ZC_HDR);
+            void *d = (void *)(rp_rd_buf[rp_zc_q[i]] + rp_zc_off - RP_ZC_HDR);
             memcpy(d, v, RP_ZC_HDR);
             n = rp_write_chunked(rp_rec_file, d, v->blockSize);
         }
@@ -1089,7 +1090,6 @@ static int rv_try_start_from_key(int p)
 static MENU_UPDATE_FUNC(rv_est_update)
 {
     int div = rv_pace >= 4 ? rv_auto_div() : rv_pace;
-    if (rv_zc && rp_redirect) div = 0;          /* zero-copy always runs at full rate */
     int fb = rp_frame_bytes(rv_res, rv_bits);
     int lv100 = rp_lv_fps1000 / 10 / (div + 1);
     int card100 = (int)((int64_t)rp_rec_kbs * 1024 * 100 / fb);
@@ -1302,6 +1302,22 @@ static void rp_rd_find(void)
     rp_busy = 0;
 }
 
+/* v18: a redirect buffer that is not Canon's current one, not excluded and
+ * not waiting for the writer; -1 if none */
+static int rp_zc_pick_free(int cur, int excl)
+{
+    for (int d = 1; d <= rp_rd_n; d++)
+    {
+        int b = (cur + d) % rp_rd_n;
+        if (b == cur || b == excl) continue;
+        int busy = 0;
+        for (int t = rp_rec_tail; t != rp_rec_head; t++)
+            if (rp_zc_q[t % rp_rec_nslots] == b) { busy = 1; break; }
+        if (!busy) return b;
+    }
+    return -1;
+}
+
 static void rp_rec_test(void)
 {
     if (rp_busy) return;
@@ -1361,7 +1377,7 @@ static void rp_rec_test(void)
         cx = 0; cw = g.w; bits = 14; cpitch = g.pitch;
         cy &= ~7;
         if (cy + ch > g.h) ch = g.h - cy;
-        skip = 1;                               /* pacing would break the in-order buffer use */
+        /* v18: pacing honoured (frames not kept go into a free buffer that is reused) */
     }
 
     /* measure the real LV frame rate (v9 MLV: 23.98 fps in movie mode;
@@ -1584,12 +1600,13 @@ static void rp_rec_test(void)
     int t_start = get_ms_clock();
     uint64_t us0 = get_us_clock();
     if (zc_fail) { stop_why = "zero-copy: redirect not confirmed"; NotifyBox(4000, "Zero-copy needs redirect - not confirmed"); }
-    /* v17 zero-copy loop. Canon writes buffer zc_cur, the pointer holds
-     * zc_ptr. When Canon's dest reaches zc_ptr, zc_cur holds a complete frame:
-     * queue it for the writer (buffer index = frame index % N, strictly in
-     * order). The next buffer may only be handed to Canon once the writer has
-     * finished with it; until then the pointer stays on the current buffer
-     * and Canon overwrites it (frames dropped, counted from the counter). */
+    /* v18 zero-copy loop with pacing. Canon writes buffer zc_cur; the
+     * pointer holds zc_ptr (a free buffer != zc_cur). When Canon's dest
+     * reaches zc_ptr, zc_cur holds a complete frame: if it is a kept frame
+     * (every skip-th), queue its buffer for the writer, otherwise it is free
+     * again at once. "Free" = not Canon's current buffer, not the pointer
+     * target, not queued. If nothing is free the pointer stays on zc_cur
+     * and Canon rewrites it (frames dropped, counted from the counter). */
     int zc_cur = 0, zc_ptr = 1, zc_stalled = 0;
     while (zc && !zc_fail && captured < nframes)
     {
@@ -1597,11 +1614,12 @@ static void rp_rec_test(void)
         if (file_bytes / 1024 + 65536 > free_kb) { stop_why = "card full"; break; }
         if (get_ms_clock() - t_start > 600000) break;
         if (file_bytes > 4000u * 1024 * 1024 - 2 * (uint32_t)(RP_ZC_HDR + zc_dlen)) break;
-        if (zc_ptr == zc_cur)
+        if (zc_ptr < 0)
         {
-            /* stalled: wait for the writer to free the next buffer */
-            if ((int)(rp_rec_head - rp_rec_tail) + 2 > rp_rd_n) { msleep(2); continue; }
-            zc_ptr = (zc_cur + 1) % rp_rd_n;
+            /* stalled: wait for the writer to free a buffer */
+            int b = rp_zc_pick_free(zc_cur, -1);
+            if (b < 0) { msleep(2); continue; }
+            zc_ptr = b;
             MEM(rp_rd_addr) = rp_rd_val(zc_ptr);
         }
         if (!rp_rd_wait_dest(rp_rd_val(zc_ptr), 250)) { stop_why = "redirect lost"; break; }
@@ -1609,43 +1627,50 @@ static void rp_rec_test(void)
         if (first_ctr && c == last) c = last + 1;
         uint64_t u_seen = get_us_clock();
         last = c;
-        if (!captured && !first_ctr) first_ctr = c;
-        uint32_t k = c - first_ctr;
-        if (captured) missed += (int)(k - last_k) - 1;
-        last_k = k;
-        /* frame in zc_cur is complete */
-        int i = rp_rec_head % rp_rec_nslots;     /* == zc_cur (nslots == N, in order) */
-        mlv_vidf_hdr_t *v = rp_rec_slot[i];
-        memset(v, 0, sizeof(*v));
-        memcpy(v->blockType, "VIDF", 4);
-        v->blockSize = RP_ZC_HDR + zc_dlen;
-        v->timestamp = u_seen - us0;
-        v->frameNumber = k;
-        v->cropPosX = 0;
-        v->cropPosY = cy;
-        v->panPosX = 0;
-        v->panPosY = cy;
-        v->frameSpace = RP_ZC_HDR - sizeof(*v);
-        if (captured < RP_FT_MAX)
-        {
-            rp_ft[captured].ctr = c;
-            rp_ft[captured].t_us = (uint32_t)(u_seen - us0);
-            rp_ft[captured].copy_us = 0;
-            rp_ft[captured].ctr_after = rp_ctr();
-        }
-        file_bytes += RP_ZC_HDR + zc_dlen;
-        rp_rec_head++;
-        captured++;
+        int done = zc_cur;
         zc_cur = zc_ptr;
-        if ((int)(rp_rec_head - rp_rec_tail) + 2 <= rp_rd_n)
+        if (!captured && !first_ctr) first_ctr = c;
+        int keep = ((c - first_ctr) % skip) == 0;
+        if (keep)
         {
-            zc_ptr = (zc_cur + 1) % rp_rd_n;
+            uint32_t k = (c - first_ctr) / skip;
+            if (captured) missed += (int)(k - last_k) - 1;
+            last_k = k;
+            int i = rp_rec_head % rp_rec_nslots;
+            mlv_vidf_hdr_t *v = rp_rec_slot[i];
+            memset(v, 0, sizeof(*v));
+            memcpy(v->blockType, "VIDF", 4);
+            v->blockSize = RP_ZC_HDR + zc_dlen;
+            v->timestamp = u_seen - us0;
+            v->frameNumber = k;
+            v->cropPosX = 0;
+            v->cropPosY = cy;
+            v->panPosX = 0;
+            v->panPosY = cy;
+            v->frameSpace = RP_ZC_HDR - sizeof(*v);
+            rp_zc_q[i] = done;
+            if (captured < RP_FT_MAX)
+            {
+                rp_ft[captured].ctr = c;
+                rp_ft[captured].t_us = (uint32_t)(u_seen - us0);
+                rp_ft[captured].copy_us = 0;
+                rp_ft[captured].ctr_after = rp_ctr();
+            }
+            file_bytes += RP_ZC_HDR + zc_dlen;
+            rp_rec_head++;          /* publish after rp_zc_q[i] is set */
+            captured++;
+        }
+        int b = rp_zc_pick_free(zc_cur, -1);
+        if (b >= 0)
+        {
+            zc_ptr = b;
             MEM(rp_rd_addr) = rp_rd_val(zc_ptr);
             zc_stalled = 0;
         }
         else
         {
-            zc_ptr = zc_cur;                    /* Canon keeps rewriting zc_cur */
+            zc_ptr = -1;
+            MEM(rp_rd_addr) = rp_rd_val(zc_cur);    /* Canon keeps rewriting zc_cur */
             if (!zc_stalled) ring_full++;
             zc_stalled = 1;
             if (rp_rec_ovf_stop) { ovf_stop = 1; break; }
@@ -2028,7 +2053,7 @@ static struct menu_entry rv_menu[] = {
                 .max    = 1,
                 .update = rv_est_update,
                 .help   = "Needs redirect ON. 2096 wide (88 black cols), 14-bit, no CPU copy.",
-                .help2  = "Height from Resolution. Frame rate setting ignored (full rate).",
+                .help2  = "Height from Resolution. Frame rate setting applies (Full = max).",
             },
             {
                 .name   = "SET starts recording",
