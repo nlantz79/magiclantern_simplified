@@ -354,6 +354,9 @@ static int rp_px14(uint32_t buf, int pitch, int x, int y)
  * "Log Canon raw state" is for.
  */
 #define RP_CANON_RAW_STATE  0x12748
+/* verified on Nick's probe-4 DNGs: clipped highlights pile up at exactly 16383
+ * (1344 px, all four CFA sites); black measured 2046 from optical black */
+#define RP_WHITE_LEVEL      16383
 #define RP_DNG_FILE         "ML/LOGS/M50RAW.DNG"
 #define RP_FRAME_FILE       "ML/LOGS/M50FRM.RAW"
 #define RP_CHUNK_1M         (1024 * 1024)
@@ -482,13 +485,13 @@ static void rp_save_dng(void)
     raw_info.frame_size = size;
     raw_info.bits_per_pixel = 14;
     raw_info.black_level = black;
-    raw_info.white_level = 16383;   /* PLACEHOLDER: real white level not measured yet */
-    /* CFA: Bayer phase guessed from a warm-lit indoor scene (R>B);
-     * start the active area one pixel in so it begins on the guessed R site. */
-    raw_info.active_area.y1 = g.y1 + 1;
-    raw_info.active_area.x1 = g.x1 + 1;
-    raw_info.active_area.y2 = g.h - ((g.h - g.y1 - 1) & 1);
-    raw_info.active_area.x2 = g.w - ((g.w - g.x1 - 1) & 1);
+    raw_info.white_level = RP_WHITE_LEVEL;
+    /* CFA verified on Nick's DNGs (probe 4): R at even row / even column,
+     * i.e. RGGB starting at (34, 88). */
+    raw_info.active_area.y1 = g.y1;
+    raw_info.active_area.x1 = g.x1;
+    raw_info.active_area.y2 = g.h - ((g.h - g.y1) & 1);
+    raw_info.active_area.x2 = g.w - ((g.w - g.x1) & 1);
     raw_info.jpeg.x = 0;
     raw_info.jpeg.y = 0;
     raw_info.jpeg.width = raw_info.active_area.x2 - raw_info.active_area.x1;
@@ -502,8 +505,8 @@ static void rp_save_dng(void)
     int ok = save_dng(RP_DNG_FILE, &raw_info);
     raw_info = saved;
 
-    my_fprintf(f, "dng: %dx%d pitch %d copy %d ms frames %X->%X black=%d white=16383(placeholder) ok=%d err=%d ret=%d pos=%d -> %s\n",
-               g.w, g.h, g.pitch, t1 - t0, c0, c1, black, ok,
+    my_fprintf(f, "dng: %dx%d pitch %d copy %d ms frames %X->%X black=%d white=%d ok=%d err=%d ret=%d pos=%d -> %s\n",
+               g.w, g.h, g.pitch, t1 - t0, c0, c1, black, RP_WHITE_LEVEL, ok,
                dng_last_error, dng_last_ret, dng_last_pos, RP_DNG_FILE);
     if (ok)
     {
@@ -715,6 +718,307 @@ static void rp_dumpf(void)
     NotifyBox(3000, "RAW probe: dumpf done (check card root)");
 }
 
+/*
+ * ---- v5: raw recording prototype (MLV) ----
+ * Grabs LiveView raw frames from Canon's buffer (0x12748+0x58) into a RAM
+ * ring, a writer task streams them to ML/LOGS/M50TEST.MLV in 1 MB writes.
+ * Measures what fps the camera can sustain; logs drops. No EDMAC, no MMIO,
+ * no Canon settings changed. Stops on frame count, half-shutter, or error.
+ * Known limits: Canon has ONE raw buffer, so a frame may be torn if a copy
+ * takes longer than a frame; no audio; no proper fps metadata yet.
+ */
+#include "../../modules/raw_video/mlv_rec/mlv.h"
+
+#define RP_REC_FILE     "ML/LOGS/M50TEST.MLV"
+#define RP_REC_SLOTS    24
+
+static int rp_rec_res = 2;      /* 0 full buffer, 1 active, 2 1920x1080, 3 1280x720, 4 640x360 */
+static int rp_rec_frames = 1;   /* index into rp_rec_frames_tab */
+static int rp_rec_cached = 0;   /* 0 uncached memcpy (proven), 1 cached + cache maintenance */
+static const int rp_rec_frames_tab[] = { 30, 60, 120, 240, 600 };
+
+static volatile int rp_rec_head, rp_rec_tail;   /* ring: producer head, writer tail */
+static volatile int rp_rec_stop, rp_rec_wr_done, rp_rec_wr_err;
+static volatile uint32_t rp_rec_written_bytes;
+static volatile int rp_rec_write_ms;
+static void *rp_rec_slot[RP_REC_SLOTS];
+static int rp_rec_slot_bytes;
+static FILE *rp_rec_file;
+
+/* clean+invalidate D-cache lines (Cortex-A9, 32 B lines) for a buffer we only
+ * read through its cacheable alias; clean+inv never loses data */
+static void rp_dcache_clean_inv(uint32_t start, uint32_t len)
+{
+    uint32_t a = start & ~31u, end = start + len;
+    for (; a < end; a += 32)
+        asm volatile("mcr p15, 0, %0, c7, c14, 1" : : "r"(a) : "memory");
+    asm volatile("dsb" : : : "memory");
+}
+
+static int rp_write_chunked(FILE *f, void *buf, int size)
+{
+    for (int pos = 0; pos < size; pos += RP_CHUNK_1M)
+    {
+        int n = MIN(RP_CHUNK_1M, size - pos);
+        if (FIO_WriteFile(f, buf + pos, n) != n) return pos;
+    }
+    return size;
+}
+
+static void rp_rec_writer(void *unused)
+{
+    while (1)
+    {
+        if (rp_rec_tail == rp_rec_head)
+        {
+            if (rp_rec_stop) break;
+            msleep(5);
+            continue;
+        }
+        int i = rp_rec_tail % RP_REC_SLOTS;
+        mlv_vidf_hdr_t *v = rp_rec_slot[i];
+        int t0 = get_ms_clock();
+        int n = rp_write_chunked(rp_rec_file, v, v->blockSize);
+        rp_rec_write_ms += get_ms_clock() - t0;
+        if (n != (int)v->blockSize)
+        {
+            rp_rec_wr_err = 1;
+            rp_rec_written_bytes += n;
+            break;
+        }
+        rp_rec_written_bytes += n;
+        rp_rec_tail++;
+    }
+    rp_rec_wr_done = 1;
+}
+
+static void rp_rec_test(void)
+{
+    if (rp_busy) return;
+    rp_busy = 1;
+    if (!lv)
+    {
+        NotifyBox(3000, "REC test: enter LiveView first");
+        rp_busy = 0;
+        return;
+    }
+    FILE *f = rp_open_log();
+    int nslots = 0;
+    rp_rec_file = 0;
+
+    int was = rp_enable_lv_raw;
+    rp_enable_lv_raw = 1;
+    rp_lv_raw_start(f);
+    rp_enable_lv_raw = was;
+
+    struct rp_geom g;
+    rp_get_geom(&g);
+    rp_log_state(f);
+    if (!g.valid)
+    {
+        NotifyBox(5000, "REC test: raw geometry invalid");
+        goto out;
+    }
+
+    /* crop: offsets keep the RGGB phase (x multiple of 8, y even) */
+    int aw = (g.w - g.x1) & ~7, ah = (g.h - g.y1) & ~1;
+    int cx = 0, cy = 0, cw = g.w, ch = g.h;
+    if (rp_rec_res >= 1)
+    {
+        static const int rw[] = { 0, 0, 1920, 1280, 640 };
+        static const int rh[] = { 0, 0, 1080, 720, 360 };
+        cw = rp_rec_res == 1 ? aw : MIN(rw[rp_rec_res], aw);
+        ch = rp_rec_res == 1 ? ah : MIN(rh[rp_rec_res], ah);
+        cx = g.x1 + (((aw - cw) / 2) & ~7);
+        cy = g.y1 + (((ah - ch) / 2) & ~1);
+    }
+    int cpitch = cw * 7 / 4;
+    int fbytes = cpitch * ch;
+    int nframes = rp_rec_frames_tab[rp_rec_frames];
+
+    rp_rec_slot_bytes = sizeof(mlv_vidf_hdr_t) + fbytes;
+    for (nslots = 0; nslots < RP_REC_SLOTS; nslots++)
+    {
+        rp_rec_slot[nslots] = fio_malloc(rp_rec_slot_bytes);
+        if (!rp_rec_slot[nslots]) break;
+    }
+    my_fprintf(f, "rec: crop %dx%d at (%d,%d) of %dx%d, %d B/frame, %d slots, %d frames, %s copy\n",
+               cw, ch, cx, cy, g.w, g.h, fbytes, nslots, nframes, rp_rec_cached ? "cached" : "uncached");
+    if (nslots < 2)
+    {
+        NotifyBox(5000, "REC test: not enough memory (%d slots)", nslots);
+        goto out;
+    }
+
+    rp_rec_file = FIO_CreateFile(RP_REC_FILE);
+    if (!rp_rec_file)
+    {
+        NotifyBox(5000, "REC test: cannot create " RP_REC_FILE);
+        goto out;
+    }
+
+    /* frame period: 0xD128 looked like ms per frame (30/40/50) - unverified */
+    int period = MEM(UNCACHEABLE(0xD128));
+    int fps1000 = (period >= 10 && period <= 100) ? 1000000 / period : 30000;
+
+    /* MLV headers, use the first slot as scratch (it is fio_malloc'ed) */
+    {
+        mlv_file_hdr_t *fh = rp_rec_slot[0];
+        memset(fh, 0, sizeof(*fh));
+        memcpy(fh->fileMagic, "MLVI", 4);
+        fh->blockSize = sizeof(*fh);
+        memcpy(fh->versionString, MLV_VERSION_STRING, sizeof(MLV_VERSION_STRING));
+        fh->fileGuid = ((uint64_t)get_us_clock() << 16) ^ rp_ctr();
+        fh->fileCount = 1;
+        fh->videoClass = MLV_VIDEO_CLASS_RAW;
+        fh->videoFrameCount = nframes;      /* planned; true count is in the log */
+        fh->sourceFpsNom = fps1000;
+        fh->sourceFpsDenom = 1000;
+
+        mlv_rawi_hdr_t *ri = (void *)fh + sizeof(*fh);
+        memset(ri, 0, sizeof(*ri));
+        memcpy(ri->blockType, "RAWI", 4);
+        ri->blockSize = sizeof(*ri);
+        ri->xRes = cw;
+        ri->yRes = ch;
+        ri->raw_info = raw_info;            /* M50 colour matrix etc. from raw.c */
+        ri->raw_info.buffer = 0;
+        ri->raw_info.width = cw;
+        ri->raw_info.height = ch;
+        ri->raw_info.pitch = cpitch;
+        ri->raw_info.frame_size = fbytes;
+        ri->raw_info.bits_per_pixel = 14;
+        ri->raw_info.black_level = rp_black(g.buf, g.pitch, g.x1, g.y1, g.h);
+        ri->raw_info.white_level = RP_WHITE_LEVEL;
+        ri->raw_info.cfa_pattern = 0x02010100;
+        ri->raw_info.exposure_bias[0] = 0;
+        ri->raw_info.exposure_bias[1] = 1;
+        if (rp_rec_res == 0)
+        {
+            ri->raw_info.active_area.y1 = g.y1;
+            ri->raw_info.active_area.x1 = g.x1;
+        }
+        else
+        {
+            ri->raw_info.active_area.y1 = 0;
+            ri->raw_info.active_area.x1 = 0;
+        }
+        ri->raw_info.active_area.y2 = ch;
+        ri->raw_info.active_area.x2 = cw;
+        ri->raw_info.jpeg.x = 0;
+        ri->raw_info.jpeg.y = 0;
+        ri->raw_info.jpeg.width = cw - ri->raw_info.active_area.x1;
+        ri->raw_info.jpeg.height = ch - ri->raw_info.active_area.y1;
+        int hb = sizeof(*fh) + sizeof(*ri);
+        if (FIO_WriteFile(rp_rec_file, fh, hb) != hb)
+        {
+            NotifyBox(5000, "REC test: header write failed");
+            goto out;
+        }
+        my_fprintf(f, "rec: fps guess %d.%03d (D128=%d), black %d white %d\n",
+                   fps1000 / 1000, fps1000 % 1000, period, ri->raw_info.black_level, RP_WHITE_LEVEL);
+    }
+
+    rp_rec_head = rp_rec_tail = 0;
+    rp_rec_stop = rp_rec_wr_done = rp_rec_wr_err = 0;
+    rp_rec_written_bytes = rp_rec_write_ms = 0;
+    task_create("rp_rec_wr", 0x1a, 0x1000, rp_rec_writer, 0);
+
+    NotifyBox(2000, "REC test: recording %d frames (half-shutter stops)", nframes);
+    int captured = 0, missed = 0, ring_full = 0, copy_ms = 0, max_copy = 0, torn = 0;
+    uint32_t last = rp_ctr(), first_ctr = 0;
+    int t_start = get_ms_clock();
+    uint64_t us0 = get_us_clock();
+    while (captured < nframes)
+    {
+        if (get_halfshutter_pressed() || rp_rec_wr_err || !lv) break;
+        if (get_ms_clock() - t_start > 600000) break;   /* 10 min safety */
+        uint32_t c = rp_ctr();
+        if (c == last)
+        {
+            msleep(1);
+            continue;
+        }
+        if (captured) missed += (int)(c - last) - 1;
+        else first_ctr = c;
+        last = c;
+        if (rp_rec_head - rp_rec_tail >= nslots)
+        {
+            ring_full++;
+            continue;
+        }
+        int i = rp_rec_head % RP_REC_SLOTS;
+        mlv_vidf_hdr_t *v = rp_rec_slot[i];
+        memset(v, 0, sizeof(*v));
+        memcpy(v->blockType, "VIDF", 4);
+        v->blockSize = rp_rec_slot_bytes;
+        v->timestamp = get_us_clock() - us0;
+        v->frameNumber = c - first_ctr;     /* gaps = dropped frames */
+        v->cropPosX = cx & ~7;
+        v->cropPosY = cy & ~1;
+        v->panPosX = cx;
+        v->panPosY = cy;
+        void *dst = (void *)v + sizeof(*v);
+        uint32_t src = g.buf + cy * g.pitch + cx * 7 / 4;
+        int t0 = get_ms_clock();
+        if (rp_rec_cached)
+        {
+            uint32_t s = (uint32_t)CACHEABLE(src);
+            rp_dcache_clean_inv(s, (ch - 1) * g.pitch + cpitch);
+            for (int y = 0; y < ch; y++)
+                memcpy(dst + y * cpitch, (void *)(s + y * g.pitch), cpitch);
+        }
+        else
+        {
+            for (int y = 0; y < ch; y++)
+                memcpy(dst + y * cpitch, UNCACHEABLE(src + y * g.pitch), cpitch);
+        }
+        int dt = get_ms_clock() - t0;
+        if (rp_ctr() != c) torn++;          /* a new frame started during the copy */
+        copy_ms += dt;
+        max_copy = MAX(max_copy, dt);
+        if (rp_rec_cached) sync_caches();   /* push the slot to RAM before the card DMA */
+        rp_rec_head++;
+        captured++;
+    }
+    int t_cap = get_ms_clock() - t_start;
+    uint32_t canon_frames = last - first_ctr + 1;
+
+    rp_rec_stop = 1;
+    for (int t = 0; t < 600 && !rp_rec_wr_done; t++) msleep(100);
+    int t_total = get_ms_clock() - t_start;
+
+    int wkbs = rp_rec_write_ms ? (int)((uint64_t)rp_rec_written_bytes / rp_rec_write_ms) : 0;
+    int fps100 = t_cap ? (int)((int64_t)captured * 100000 / t_cap) : 0;
+    my_fprintf(f, "rec: captured %d/%d in %d ms, canon frames %d, missed %d, ring-full %d, torn %d\n",
+               captured, nframes, t_cap, canon_frames, missed, ring_full, torn);
+    my_fprintf(f, "rec: canon fps x100 %d, captured fps x100 %d, copy avg %d ms max %d ms\n",
+               t_cap ? (int)canon_frames * 100000 / t_cap : 0,
+               t_cap ? captured * 100000 / t_cap : 0,
+               captured ? copy_ms / captured : 0, max_copy);
+    my_fprintf(f, "rec: wrote %d frames (%u B) in %d ms of writing = %d KB/s, total %d ms, writer %s%s\n",
+               rp_rec_tail, rp_rec_written_bytes, rp_rec_write_ms, wkbs, t_total,
+               rp_rec_wr_done ? "done" : "STUCK", rp_rec_wr_err ? " WRITE ERROR" : "");
+    NotifyBox(10000, "REC: %d/%d frames, %d missed, %d.%02d fps, card %d KB/s%s",
+              captured, nframes, missed,
+              fps100 / 100, fps100 % 100,
+              wkbs, rp_rec_wr_err ? " ERR" : "");
+
+out:
+    if (rp_rec_file)
+    {
+        if (!rp_rec_wr_done) msleep(2000);
+        FIO_CloseFile(rp_rec_file);
+        rp_rec_file = 0;
+    }
+    rp_lv_raw_stop(f);
+    /* only free the ring once the writer is surely gone */
+    if (rp_rec_wr_done || nslots < 2 || !rp_rec_stop)
+        for (int i = 0; i < nslots; i++) fio_free(rp_rec_slot[i]);
+    if (f) FIO_CloseFile(f);
+    rp_busy = 0;
+}
+
 static struct menu_entry rp_menu[] = {
     {
         .name   = "M50 RAW probe",
@@ -751,7 +1055,35 @@ static struct menu_entry rp_menu[] = {
                 .select = run_in_separate_task,
                 .icon_type = IT_ACTION,
                 .help   = "One LiveView raw frame -> ML/LOGS/M50RAW.DNG.",
-                .help2  = "Uses Canon's width/height. White level is a placeholder.",
+                .help2  = "Canon width/height, RGGB, white 16383, black from OB.",
+            },
+            {
+                .name   = "REC test: resolution",
+                .priv   = &rp_rec_res,
+                .max    = 4,
+                .choices = CHOICES("Full buffer", "Active area", "1920x1080", "1280x720", "640x360"),
+                .help   = "Crop for the raw recording test (centered).",
+            },
+            {
+                .name   = "REC test: frames",
+                .priv   = &rp_rec_frames,
+                .max    = 4,
+                .choices = CHOICES("30", "60", "120", "240", "600"),
+            },
+            {
+                .name   = "REC test: copy method",
+                .priv   = &rp_rec_cached,
+                .max    = 1,
+                .choices = CHOICES("Uncached", "Cached+flush"),
+                .help   = "Uncached: proven, slow. Cached+flush: experimental, faster?",
+            },
+            {
+                .name   = "Start raw REC test",
+                .priv   = rp_rec_test,
+                .select = run_in_separate_task,
+                .icon_type = IT_ACTION,
+                .help   = "Records LV raw to ML/LOGS/M50TEST.MLV, logs fps/drops.",
+                .help2  = "Half-shutter stops. Prototype: frames may be torn.",
             },
             {
                 .name   = "Log Canon raw state",
