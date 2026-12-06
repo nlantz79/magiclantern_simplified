@@ -139,3 +139,7 @@ counters 0/0, EncBufNum (mgr+0x394/+0x398) 0/0 before and after.
 - Encode itself is fast: callback ~22 ms after our answer to the resource request (includes the answer call).
 - Next (v27, 12_CRX_v27_multiframe_721dea7fd): 12-frame live chain with per-stage timing (copy to cached RAM, repack in cached
   RAM, copy to the frozen buffer, encode, free). Dispatcher trace hook dropped (2 MMU pages), res string no longer uses "%%".
+
+## v27 "CRX hook not installed (2048)" -> v28
+- Cause: ROM-patch remap pool exhausted. Pool pages are never given back by unpatch (static backing_page_index in patch_mmu.c). v27 had 2 pages; a HW 10/12-bit REC test earlier in the same boot used one (hook E054A9BA), E024 hooks took the second, the E0571974 trace hook needed a third -> result 0x800 (E_PATCH_BAD_MMU_PAGE). Not a skipped user step.
+- v28: hook at E0571974 removed (self-answer is keyed on the algsmgr task-entry hook instead; callback E024B757 + ctx=manager were identical in every run), pool back to 3 pages (M50_MMU_EXTRA_PAGES=2), RscMgr dump dropped. _bss_end 0x16e300 (same layout as v26). First .bss must stay under 0x130000 (only ~0x8C bytes spare): if the linker guard trips, trim code. Message now says "(pages used up: restart)" for 0x800.
