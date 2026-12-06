@@ -17,11 +17,19 @@ RESTARTSTART = 0xdc870
 # Cortex A9, binaries loaded as Thumb
 CFLAGS_PLATFORM = -mthumb -mlong-calls
 
-# CRX (lossless CR3) probe code: off by default. It pushed the image over a 64 KB
-# boundary (bss moved 0x120000 -> 0x130000, 64 KB more reserved memory) in the
-# build that did not boot. Build with `make CRX=1` to include it.
+# CRX (lossless CR3) probe code: off by default. Root cause of the boot hang of
+# 5601aa78f / the first CRX variant: the image crossed 0x120000, the 64 KB-aligned
+# MMU space pushed bss to 0x130000, ML reserved 0x9c090 B and Canon's user_mem had
+# only 0x78890 left (< MINIMUM_USER_MEM_LEFT 0x80010) -> boot-d678.c "not enough
+# user mem" -> while(1). `make CRX=1` includes the probe and splits bss around the
+# MMU space (-DM50_BSS_SPLIT) so the reservation stays at the old size.
 ifeq ($(CRX),1)
 CFLAGS_PLATFORM += -DM50_WITH_CRX
+SPLIT = 1
+endif
+# SPLIT=1: bss split around the 64 KB-aligned MMU space (see src/magiclantern.lds.S)
+ifeq ($(SPLIT),1)
+CFLAGS_PLATFORM += -DM50_BSS_SPLIT
 endif
 PLATFORM_ARCH = armv7-a
 

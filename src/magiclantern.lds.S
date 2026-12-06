@@ -118,9 +118,27 @@ SECTIONS
     /* BSS segment to be zeroed */
     . = ALIGN(64);
     _bss_start = .;
+#if defined(M50_BSS_SPLIT)
+    /* M50: the MMU space (patch_mmu.c) needs 0x10000 alignment, which used to
+     * push all of bss to the next 64 KB boundary and waste up to 63 KB of the
+     * memory stolen from Canon (boot then fails the MINIMUM_USER_MEM_LEFT check
+     * -> green LED, no logs). Fill the gap before the aligned space with some
+     * bss, put the rest after it. */
+    .bss : { *raw_probe.o(.bss) *module.o(.bss) *mem.o(.bss) }
+    . = ALIGN(0x10000);
+    .bss_mmu : { *(.bss.mmu_space) }
+    .bss_rest : { *(.bss) }
+#else
     .bss : { *(.bss) }
+#endif
     . = ALIGN(64);
     _bss_end = .;
+#if defined(CONFIG_M50_110)
+    /* Canon user_mem on the M50 is 0x114920 bytes from 0xdc870; boot needs at
+     * least MINIMUM_USER_MEM_LEFT (0x80010) of it left after ML's reservation.
+     * Limit leaves ~8 KB of margin. Over this the camera hangs at boot. */
+    ASSERT(_bss_end <= 0x16C000, "ML image+bss too big for the M50 reserved memory: camera would not boot")
+#endif
 
     /* debug info copied from gcc 5.2's default linker script */
     /* these should not end up in magiclantern.bin */

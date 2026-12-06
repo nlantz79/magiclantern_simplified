@@ -32,9 +32,17 @@
 //   0x300 padding
 //   0x400 per L2 table (0x400 aligned) // need one per 1MB region containing remaps
 // sizeof(struct mmu_L2_page_info)
+#ifdef M50_BSS_SPLIT
+/* Own section, so the linker script can put 0x10000-aligned MMU space in the
+ * middle of bss and fill the alignment gap with ordinary bss (see lds) */
+#define MMU_SPACE_SECTION __attribute__((section(".bss.mmu_space")))
+#else
+#define MMU_SPACE_SECTION
+#endif
 static uint8_t generic_mmu_space[MMU_PAGE_SIZE + MMU_L1_TABLE_SIZE
                                  + 0x300 + MMU_L2_TABLE_SIZE
                                  + sizeof(struct mmu_L2_page_info)]
+               MMU_SPACE_SECTION
                __attribute__((aligned(0x10000)));
 #endif
 
