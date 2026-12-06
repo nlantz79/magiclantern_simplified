@@ -746,7 +746,10 @@ static void rp_dumpf(void)
  */
 #include "../../modules/raw_video/mlv_rec/mlv.h"
 
-#define RP_REC_FILE     "ML/LOGS/M50TEST.MLV"
+#define RP_REC_TESTFILE "ML/LOGS/M50TEST.MLV"
+static char rp_rec_path[96] = RP_REC_TESTFILE;  /* v13: per-clip names for the RAW video recorder */
+#define RP_REC_FILE     rp_rec_path
+static int rp_rec_is_clip = 0;                  /* 1: started from the RAW video menu / SET */
 /* v5 allocated up to 24 slots "until fio_malloc fails" (~87 MB): that drains
  * the shoot memory / system heap Canon needs in LiveView and is the prime
  * suspect for the freeze + reboot on Nick's camera. Keep the ring small. */
@@ -800,9 +803,12 @@ static volatile int rp_keylog[24];
 static volatile int rp_keylog_n = 0;
 static volatile int rp_halfprop_n = 0;
 
+static int rv_try_start_from_key(int p);
+
 int m50_rec_key(struct event * event)
 {
-    if (!rp_rec_active || !event) return 1;
+    if (!event) return 1;
+    if (!rp_rec_active) return rv_try_start_from_key(event->param);
     int p = event->param;
     if (rp_keylog_n < (int)COUNT(rp_keylog)) rp_keylog[rp_keylog_n++] = p;
     if (p == GMT_GUICMD_OPEN_SLOT_COVER || p == GMT_GUICMD_START_AS_CHECK || p == GMT_GUICMD_LOCK_OFF)
@@ -968,6 +974,91 @@ static MENU_UPDATE_FUNC(rp_rec_est_update)
     MENU_SET_RINFO("~%d.%d fps", e / 100, (e % 100) / 10);
 }
 
+/* ---------------- v13: RAW video recorder (usable front end) ----------------
+ * Uses the same engine as the REC test, with its own persistent settings,
+ * per-clip file names and SET start/stop in LiveView. */
+CONFIG_INT("m50.raw.enabled", rv_enabled, 0);
+CONFIG_INT("m50.raw.res", rv_res, RP_RES_1280x720);
+CONFIG_INT("m50.raw.bits", rv_bits, 2);          /* 10-bit */
+CONFIG_INT("m50.raw.pace", rv_pace, 4);          /* 0..3: every 1..4th frame, 4: auto (match card) */
+CONFIG_INT("m50.raw.setkey", rv_setkey, 1);      /* SET in LiveView starts/stops */
+CONFIG_INT("m50.raw.ovf", rv_ovf_stop, 0);
+CONFIG_INT("m50.raw.num", rp_clip_num, 0);
+
+static int rp_frame_bytes(int res, int bits_idx)
+{
+    struct rp_geom g = { .w = 2096, .h = 1164, .x1 = 88, .y1 = 34 };
+    int cw, ch;
+    rp_res_dims(&g, res, &cw, &ch);
+    int bits = res == 0 ? 14 : rp_bits_tab[bits_idx];
+    if (bits != 14) cw &= ~7;
+    return (32 + cw * bits / 8 * ch + RP_ALIGN - 1) & ~(RP_ALIGN - 1);
+}
+
+/* auto pacing: smallest "every Nth frame" whose data rate the card can take
+ * (90% of the last measured sustained speed) */
+static int rv_auto_div(void)
+{
+    int fb = rp_frame_bytes(rv_res, rv_bits);
+    int64_t card100 = (int64_t)rp_rec_kbs * 1024 * 90 / fb;    /* fps x100 at 90% */
+    int lv100 = rp_lv_fps1000 / 10;
+    for (int n = 1; n <= 4; n++)
+        if (lv100 / n <= card100) return n - 1;
+    return 3;
+}
+
+static void rp_rec_test(void);
+
+static void rv_record(void)
+{
+    if (rp_busy || rp_rec_active) return;
+    /* pick a free clip name: DCIM dir like mlv_lite, M50_nnnn.MLV */
+    const char *dir = get_dcim_dir();         /* "B:/DCIM/100CANON", no trailing slash */
+    if (!dir || strstr(dir, "/000")) dir = "ML/LOGS";   /* folder number not known yet */
+    uint32_t sz;
+    for (int tries = 0; tries < 10000; tries++)
+    {
+        rp_clip_num = (rp_clip_num + 1) % 10000;
+        snprintf(rp_rec_path, sizeof(rp_rec_path), "%s/M50_%04d.MLV", dir, rp_clip_num);
+        if (FIO_GetFileSize(rp_rec_path, &sz) != 0) break;     /* does not exist */
+    }
+    /* settings for the engine */
+    int s_res = rp_rec_res, s_bits = rp_rec_bits, s_div = rp_rec_div, s_frames = rp_rec_frames,
+        s_card = rp_rec_to_card, s_cached = rp_rec_cached, s_budget = rp_rec_budget, s_ovf = rp_rec_ovf_stop;
+    rp_rec_res = rv_res; rp_rec_bits = rv_bits;
+    rp_rec_div = rv_pace >= 4 ? rv_auto_div() : rv_pace;
+    rp_rec_frames = 5;          /* until stopped */
+    rp_rec_to_card = 1; rp_rec_cached = 1; rp_rec_budget = 0; rp_rec_ovf_stop = rv_ovf_stop;
+    rp_rec_is_clip = 1;
+    rp_rec_test();
+    rp_rec_is_clip = 0;
+    snprintf(rp_rec_path, sizeof(rp_rec_path), RP_REC_TESTFILE);
+    rp_rec_res = s_res; rp_rec_bits = s_bits; rp_rec_div = s_div; rp_rec_frames = s_frames;
+    rp_rec_to_card = s_card; rp_rec_cached = s_cached; rp_rec_budget = s_budget; rp_rec_ovf_stop = s_ovf;
+}
+
+static void rv_record_task(void *unused) { rv_record(); }
+
+/* called from m50_rec_key (GUI task): SET in LiveView, ML menu closed */
+static int rv_try_start_from_key(int p)
+{
+    if (!rv_enabled || !rv_setkey || p != BGMT_PRESS_SET) return 1;
+    if (!lv || gui_menu_shown()) return 1;
+    if (rp_busy || rp_rec_active) return 0;     /* starting up / finishing: don't let Canon have it */
+    task_create("rv_rec", 0x1a, 0x4000, rv_record_task, 0);
+    return 0;
+}
+
+static MENU_UPDATE_FUNC(rv_est_update)
+{
+    int div = rv_pace >= 4 ? rv_auto_div() : rv_pace;
+    int fb = rp_frame_bytes(rv_res, rv_bits);
+    int lv100 = rp_lv_fps1000 / 10 / (div + 1);
+    int card100 = (int)((int64_t)rp_rec_kbs * 1024 * 100 / fb);
+    int e = MIN(lv100, card100);
+    MENU_SET_RINFO("~%d.%d fps", e / 100, (e % 100) / 10);
+}
+
 static void rp_rec_test(void)
 {
     if (rp_busy) return;
@@ -978,8 +1069,9 @@ static void rp_rec_test(void)
         rp_busy = 0;
         return;
     }
-    rp_trail("=== REC test start: res %d bits %d skip %d budget %d ovf-stop %d frames %d copy %s card %d",
-             rp_rec_res, rp_bits_tab[rp_rec_bits], rp_rec_div + 1, rp_rec_budget_tab[rp_rec_budget], rp_rec_ovf_stop,
+    if (!rp_rec_is_clip) snprintf(rp_rec_path, sizeof(rp_rec_path), RP_REC_TESTFILE);
+    rp_trail("=== %s start: res %d bits %d skip %d budget %d ovf-stop %d frames %d copy %s card %d",
+             rp_rec_is_clip ? rp_rec_path : "REC test", rp_rec_res, rp_bits_tab[rp_rec_bits], rp_rec_div + 1, rp_rec_budget_tab[rp_rec_budget], rp_rec_ovf_stop,
              rp_rec_frames_tab[rp_rec_frames], rp_rec_cached ? "cached" : "uncached", rp_rec_to_card);
     FILE *f = rp_open_log();
     int nslots = 0;
@@ -1062,12 +1154,19 @@ static void rp_rec_test(void)
 
     if (rp_rec_to_card)
     {
-        rp_trail("create " RP_REC_FILE);
+        rp_trail("create %s", RP_REC_FILE);
         rp_rec_file = FIO_CreateFile(RP_REC_FILE);
+        if (!rp_rec_file && rp_rec_is_clip)
+        {
+            /* fallback: ML/LOGS is proven writable on this camera */
+            rp_trail("create failed, falling back to ML/LOGS");
+            snprintf(rp_rec_path, sizeof(rp_rec_path), "ML/LOGS/M50_%04d.MLV", rp_clip_num);
+            rp_rec_file = FIO_CreateFile(RP_REC_FILE);
+        }
         if (!rp_rec_file)
         {
             rp_trail("create failed");
-            NotifyBox(5000, "REC test: cannot create " RP_REC_FILE);
+            NotifyBox(5000, "REC: cannot create %s", RP_REC_FILE);
             goto out;
         }
     }
@@ -1282,7 +1381,8 @@ static void rp_rec_test(void)
         if (get_ms_clock() - last_note > 1000)
         {
             last_note = get_ms_clock();
-            NotifyBox(1500, "REC %d fr %ds - half-press/SET/M.Fn stops", captured, (last_note - t_start) / 1000);
+            NotifyBox(1500, "REC %d fr %ds drop %d - half-press/SET stops", captured, (last_note - t_start) / 1000,
+                      missed + ring_full);
         }
         msleep(1);
     }
@@ -1417,7 +1517,11 @@ out:
 
 /* which Canon dialog backs the ML menu in LiveView (see consts.h);
  * persisted so it can be set once even if the menu keeps closing */
-CONFIG_INT("m50.menu.dlg", m50_menu_dlg, 0);
+/* v13: probe12 (Nick) - 0x66 keeps the ML menu up. MENUEVT 'X' samples: with
+ * 0x63/0x64/0x65/0x68 Canon repaints our layer (40/40 sampled pixels changed
+ * every ~2 s), with 0x66 zero changes. So 0x66 is now index 0 / default, new
+ * config key so old saved values (0 = 0x63) don't carry over. */
+CONFIG_INT("m50.menu.dlg2", m50_menu_dlg, 0);
 /* v11: MENUEVT (probe10) shows Canon drops the 0x63 dialog to mode 0 exactly
  * ~6.0 s after the last key event in 3 of 3 sessions, despite the 2 s
  * SetGUIRequestMode pokes. Every real key press is preceded by event 0x61,
@@ -1425,7 +1529,7 @@ CONFIG_INT("m50.menu.dlg", m50_menu_dlg, 0);
  * the ML menu is open in LV (menu.c). */
 CONFIG_INT("m50.menu.keepalive", m50_menu_keepalive, 1);
 
-static const int m50_menu_modes[] = { 0x63, GUIMODE_MENU, GUIMODE_PLAY, 0x64, 0x65, 0x66, 0x68 };
+static const int m50_menu_modes[] = { 0x66, 0x63, GUIMODE_MENU, GUIMODE_PLAY, 0x64, 0x65, 0x68 };
 static int m50_menu_latched = 0;
 int m50_menu_dlg_mode(void)
 {
@@ -1444,6 +1548,90 @@ void m50_menu_dlg_latch(void)
     m50_menu_latched = COERCE(m50_menu_dlg, 0, (int)COUNT(m50_menu_modes) - 1);
 }
 
+static MENU_SELECT_FUNC(rv_record_select)
+{
+    if (rp_busy) return;
+    gui_stop_menu();
+    task_create("rv_rec", 0x1a, 0x4000, rv_record_task, 0);
+}
+
+static MENU_UPDATE_FUNC(rv_record_update)
+{
+    if (rp_rec_active) MENU_SET_VALUE("RECORDING");
+    else MENU_SET_VALUE("M50_%04d.MLV next", (rp_clip_num + 1) % 10000);
+}
+
+static struct menu_entry rv_menu[] = {
+    {
+        .name   = "RAW video (M50)",
+        .priv   = &rv_enabled,
+        .max    = 1,
+        .update = rv_est_update,
+        .select = menu_open_submenu,
+        .help   = "Experimental MLV raw recorder for the M50 (unofficial fork).",
+        .help2  = "ON: SET in LiveView starts/stops. Half-press also stops.",
+        .submenu_width = 710,
+        .children = (struct menu_entry[]) {
+            {
+                .name   = "Enable",
+                .priv   = &rv_enabled,
+                .max    = 1,
+                .help   = "Turns on the SET-key start in LiveView.",
+            },
+            {
+                .name   = "Resolution",
+                .priv   = &rv_res,
+                .min    = 2,
+                .max    = 8,
+                .update = rv_est_update,
+                .choices = CHOICES("Full buffer", "Active area", "1920x1080", "1920x800", "1600x900",
+                                   "1280x720", "1280x540", "1152x648", "640x360"),
+                .help   = "Centre crop of Canon's 2096x1164 movie LiveView raw (~1:1 pixels).",
+                .help2  = "Right: estimated sustained fps for your card.",
+            },
+            {
+                .name   = "Bit depth",
+                .priv   = &rv_bits,
+                .max    = 2,
+                .update = rv_est_update,
+                .choices = CHOICES("14-bit", "12-bit", "10-bit"),
+                .help   = "Fewer bits = smaller frames = higher fps on a slow card.",
+            },
+            {
+                .name   = "Frame rate",
+                .priv   = &rv_pace,
+                .max    = 4,
+                .update = rv_est_update,
+                .choices = CHOICES("Full (every frame)", "1/2 (every 2nd)", "1/3 (every 3rd)", "1/4 (every 4th)", "Auto: match card"),
+                .help   = "Keep every Nth LiveView frame: steady motion instead of random drops.",
+                .help2  = "Auto uses the card speed measured on the last long clip.",
+            },
+            {
+                .name   = "When buffer full",
+                .priv   = &rv_ovf_stop,
+                .max    = 1,
+                .choices = CHOICES("Drop frames", "Stop recording"),
+                .help   = "Card too slow: skip frames (default) or stop the clip.",
+            },
+            {
+                .name   = "SET starts recording",
+                .priv   = &rv_setkey,
+                .max    = 1,
+                .help   = "In LiveView with the ML menu closed, SET starts a clip.",
+                .help2  = "SET, half-press or M.Fn stops it.",
+            },
+            {
+                .name   = "Record now",
+                .select = rv_record_select,
+                .update = rv_record_update,
+                .help   = "Closes the menu and records until half-press / SET / M.Fn.",
+                .help2  = "Clips: DCIM/100CANON/M50_nnnn.MLV (fallback ML/LOGS).",
+            },
+            MENU_EOL,
+        },
+    },
+};
+
 static struct menu_entry rp_menu[] = {
     {
         .name   = "M50 RAW probe",
@@ -1456,9 +1644,9 @@ static struct menu_entry rp_menu[] = {
                 .name   = "ML menu backing (test)",
                 .priv   = &m50_menu_dlg,
                 .max    = 6,
-                .choices = CHOICES("LV dialog 0x63", "Canon menu", "Play mode", "LV dialog 0x64", "LV dialog 0x65", "LV dialog 0x66", "LV dialog 0x68"),
+                .choices = CHOICES("LV dialog 0x66", "LV dialog 0x63", "Canon menu", "Play mode", "LV dialog 0x64", "LV dialog 0x65", "LV dialog 0x68"),
                 .help   = "Canon screen kept behind the ML menu in LiveView. Saved.",
-                .help2  = "Takes effect next time the ML menu opens. 0x64-0x68: untested.",
+                .help2  = "Next menu open. 0x66 = default, stays visible (tested). Others get painted over.",
             },
             {
                 .name   = "ML menu keep-alive (test)",
@@ -1618,6 +1806,7 @@ static struct menu_entry rp_menu[] = {
 static void raw_probe_init()
 {
     menu_add("Debug", rp_menu, COUNT(rp_menu));
+    menu_add("Movie", rv_menu, COUNT(rv_menu));
 }
 
 INIT_FUNC(__FILE__, raw_probe_init);
