@@ -46,6 +46,9 @@
 #include <property.h>
 #include <tasks.h>
 #include <tskmon.h>
+#include <patch.h>
+#include <edmac.h>
+#include "fps-engio_per_cam.h"     /* Bilal Fakhouri: FPS timer registers (850c229b5) */
 
 #define RP_LOG          "ML/LOGS/RAWPRB.LOG"
 #define RP_DUMP         "ML/LOGS/RAWBUF.BIN"
@@ -455,7 +458,8 @@ static void rp_log_state(FILE *f)
     my_fprintf(f, "canon raw state @%X:", RP_CANON_RAW_STATE);
     for (int o = 0; o <= 0x68; o += 4)
         my_fprintf(f, "%s%02X=%X", (o % 32) ? " " : "\n  ", o, RP_CS(o));
-    my_fprintf(f, "\ngeom: buf=%08X w=%d h=%d pitch=%d frame=%d valid=%d (D1C8=%08X D1C4=%08X)\n",
+    my_fprintf(f, "\nFPS timers (read only): A %d (A+4 %d) B %d\n", lv ? get_fps_register_a() : -1, lv ? get_fps_register_a_default() : -1, lv ? get_fps_register_b() : -1);
+    my_fprintf(f, "geom: buf=%08X w=%d h=%d pitch=%d frame=%d valid=%d (D1C8=%08X D1C4=%08X)\n",
                g.buf, g.w, g.h, g.pitch, g.pitch * g.h, g.valid,
                MEM(UNCACHEABLE(RP_RAW_PTR_ADDR)), MEM(UNCACHEABLE(RP_RAW_SIZE_ADDR)));
 }
@@ -1090,6 +1094,9 @@ CONFIG_INT("m50.raw.redirect", rp_redirect, 0);
  * active_area), 14-bit; height comes from the Resolution preset. */
 CONFIG_INT("m50.raw.zc", rv_zc, 0);
 static int rp_rec_zc;                   /* engine copy of rv_zc for this run */
+/* v22: hardware 10/12-bit packing with zero-copy (see rp_hw_enable) */
+CONFIG_INT("m50.raw.hw", rv_hw, 0);
+static int rp_rec_hw;                   /* engine copy for this run */
 #define RP_ZC_HDR 512                   /* VIDF header block, data starts at +512 */
 
 static int rp_frame_bytes(int res, int bits_idx)
@@ -1098,7 +1105,10 @@ static int rp_frame_bytes(int res, int bits_idx)
     int cw, ch;
     rp_res_dims(&g, res, &cw, &ch);
     if (rv_zc && rp_redirect)
-        return RP_ZC_HDR + ((g.w * 14 / 8 * ch + RP_ALIGN - 1) & ~(RP_ALIGN - 1));
+    {
+        int zb = (rv_hw && rp_bits_tab[bits_idx] != 14) ? rp_bits_tab[bits_idx] : 14;   /* v22 */
+        return RP_ZC_HDR + ((g.w * zb / 8 * ch + RP_ALIGN - 1) & ~(RP_ALIGN - 1));
+    }
     int bits = res == 0 ? 14 : rp_bits_tab[bits_idx];
     if (bits != 14) cw &= ~7;
     return (32 + cw * bits / 8 * ch + RP_ALIGN - 1) & ~(RP_ALIGN - 1);
@@ -1140,8 +1150,10 @@ static void rv_record(void)
     rp_rec_to_card = 1; rp_rec_cached = 1; rp_rec_budget = 0; rp_rec_ovf_stop = rv_ovf_stop;
     rp_rec_is_clip = 1;
     rp_rec_zc = rv_zc && rp_redirect;
+    rp_rec_hw = rv_hw && rp_rec_zc;
     rp_rec_test();
     rp_rec_zc = 0;
+    rp_rec_hw = 0;
     rp_rec_is_clip = 0;
     snprintf(rp_rec_path, sizeof(rp_rec_path), RP_REC_TESTFILE);
     rp_rec_res = s_res; rp_rec_bits = s_bits; rp_rec_div = s_div; rp_rec_frames = s_frames;
@@ -1400,6 +1412,152 @@ static int rp_zc_pick_free(int cur, int excl)
     return -1;
 }
 
+
+/* ==================================================================================
+ * v22: hardware 10/12-bit packing for zero-copy (OFF by default)
+ *
+ * Method and addresses are Bilal Fakhouri's (M50_rawvideo, commits a76353071 and
+ * ce6429b86, forum topic 27436): Canon's raw EDMAC channel 3 packs the sensor
+ * data itself, and its mode lives in a word of Canon's raw state (0x127B4:
+ * 2 = 14 bit, 1 = 12 bit, 0 = 10 bit). Writing the word alone gives repeated
+ * frames, because Canon still programs the channel with the 14-bit row size,
+ * so edmac_set_size (E054A9BA) is hooked and the row size (xb) is rescaled.
+ * What is different here:
+ *   - used together with the redirect + zero-copy writer: the card gets Canon's
+ *     already packed rows, no CPU time at all, 10-bit frames are 71% of 14-bit;
+ *   - the hook only touches channel 3, only while we record, and calls our
+ *     function through a literal (his raw.c version had a missing return value
+ *     in the installer and compared the register ADDRESS with the mode value);
+ *   - before anything is recorded the packed optical-black area is decoded and
+ *     compared with the 14-bit black level measured just before; on a mismatch
+ *     everything is undone and the clip is recorded as normal 14-bit zero-copy.
+ * ================================================================================== */
+#define RP_PACK_FIELD       0x127B4
+#define RP_EDMAC_SETSIZE    0xE054A9BA
+#define RP_EDMAC_RAWCH      3
+static volatile int rp_hw_bits = 14;        /* read by the hook, 14 = pass through */
+static int rp_hw_on, rp_hw_orig;
+static struct patch rp_hw_patch;
+static uint8_t rp_hw_code[8];
+_Static_assert(__builtin_offsetof(struct edmac_info, xb) == 0x24, "edmac_info.xb must be at +0x24 (ROM reads it there)");
+
+void rp_hw_adjust(uint32_t channel, struct edmac_info *e)
+{
+    int b = rp_hw_bits;
+    if (b == 14 || channel != RP_EDMAC_RAWCH || !e->xb || !e->yb) return;
+    uint32_t w = e->xb * 8 / 14;            /* Canon passes the 14-bit row size in bytes */
+    e->xb = w * b / 8;
+}
+
+/* entry from the patched start of edmac_set_size(r0 = channel, r1 = struct edmac_info *):
+ * runs the adjuster with all registers saved, then the two original instructions
+ * that were overwritten and jumps back (E054A9C2 | thumb) */
+void __attribute__((noinline, naked, aligned(4))) rp_hw_setsize_hook(void)
+{
+    asm volatile(
+        "push {r0-r11, lr}\n"
+        "sub  sp, #4\n"
+        "ldr  r3, =rp_hw_adjust\n"
+        "blx  r3\n"
+        "add  sp, #4\n"
+        "pop  {r0-r11, lr}\n"
+        "push {r4,r5,r6,r7,r8,r9,r10,r11,lr}\n"
+        "mov  r5, r0\n"
+        "movw r0, #0x7BA0\n"
+        "movt r0, #0xE0DD\n"
+        "movw r3, #0xA9C3\n"
+        "movt r3, #0xE054\n"
+        "bx   r3\n"
+        ".ltorg\n");
+}
+
+static int rp_hw_install(void)
+{
+    struct function_hook_patch fp = {
+        .patch_addr = RP_EDMAC_SETSIZE,
+        .orig_content = { 0x2d, 0xE9, 0xF0, 0x4F, 0x05, 0x46, 0x83, 0x48 },
+        .target_function_addr = (uint32_t)rp_hw_setsize_hook,
+        .description = "M50 raw EDMAC row size",
+    };
+    memset(&rp_hw_patch, 0, sizeof(rp_hw_patch));
+    if (convert_f_patch_to_patch(&fp, &rp_hw_patch, rp_hw_code)) return -1;
+    return apply_patches(&rp_hw_patch, 1) == E_PATCH_OK ? 0 : -2;
+}
+
+/* pixel x of a packed row: MSB-first bit stream in little-endian 16-bit words
+ * (the same packing rp_pack_row writes and mlv_lite files use) */
+static uint32_t rp_px_packed(const uint16_t *row, int x, int bits)
+{
+    int bp = x * bits;
+    const uint16_t *p = row + bp / 16;
+    uint32_t v = ((uint32_t)p[0] << 16) | p[1];
+    return (v >> (32 - (bp % 16) - bits)) & ((1u << bits) - 1);
+}
+
+/* Switch Canon to `bits` and verify against the 14-bit black level measured
+ * before. Returns 0 if the packed frames decode to the expected black, else
+ * undoes everything and returns non-zero. */
+static void rp_hw_disable(void);
+static int rp_hw_enable(FILE *f, int bits, int black14, int pitch14)
+{
+    int orig = MEM(UNCACHEABLE(RP_PACK_FIELD));
+    rp_trail("hw pack: field %X = %d (expect 2 = 14 bit)", RP_PACK_FIELD, orig);
+    if (orig != 2) return -3;                   /* not what we mapped: touch nothing */
+    int r = rp_hw_install();
+    if (r) { rp_trail("hw pack: hook install failed (%d)", r); return r; }
+    rp_hw_orig = orig;
+    rp_hw_on = 1;
+    rp_hw_bits = bits;
+    MEM(RP_PACK_FIELD) = bits == 12 ? 1 : 0;
+    /* let a few frames through the new setting, then look at the black rows */
+    uint32_t c0 = rp_ctr(); int t0 = get_ms_clock();
+    while (rp_ctr() - c0 < 6 && get_ms_clock() - t0 < 1500) msleep(5);
+    uint32_t frames = rp_ctr() - c0;
+    uint32_t buf = RP_CS(0x58);
+    int pitch = 2096 * bits / 8;
+    int exp = black14 >> (14 - bits);
+    int n = 0, sum = 0;
+    for (int y = 8; y < 32; y += 2)
+        for (int x = 8; x < 80; x += 4)
+        {
+            sum += rp_px_packed((const uint16_t *)UNCACHEABLE(buf + y * pitch), x, bits);
+            n++;
+        }
+    int mean = n ? sum / n : -1, dev = 0;
+    for (int y = 8; y < 32; y += 2)
+        for (int x = 8; x < 80; x += 4)
+        {
+            int d = (int)rp_px_packed((const uint16_t *)UNCACHEABLE(buf + y * pitch), x, bits) - mean;
+            dev += d < 0 ? -d : d;
+        }
+    dev = n ? dev / n : -1;
+    int tol = MAX(4, exp / 16), dtol = MAX(8, exp / 8);
+    int ok = frames >= 3 && mean >= 0 && ABS(mean - exp) <= tol && dev <= dtol;
+    rp_trail("hw pack: %d bit, %d frames passed, OB mean %d (expect %d +-%d), dev %d (max %d), dest %08X, pitch14 %d -> %s",
+             bits, (int)frames, mean, exp, tol, dev, dtol, buf, pitch14, ok ? "OK" : "MISMATCH");
+    if (f) my_fprintf(f, "hw pack: %d bit, frames %d, OB mean %d expect %d+-%d, dev %d, %s\n", bits, (int)frames, mean, exp, tol, dev,
+                      ok ? "OK" : "MISMATCH");
+    if (!ok)
+    {
+        const uint16_t *w = (const uint16_t *)UNCACHEABLE(buf + 8 * pitch);
+        rp_trail("hw pack: first words row 8: %04X %04X %04X %04X %04X %04X %04X %04X", w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+        rp_hw_disable();
+        return -4;
+    }
+    return 0;
+}
+
+static void rp_hw_disable(void)
+{
+    if (!rp_hw_on) return;
+    rp_hw_bits = 14;                            /* hook becomes a pass-through first */
+    MEM(RP_PACK_FIELD) = rp_hw_orig;
+    msleep(250);                                /* a few frames at 14 bit before the hook goes */
+    int r = unpatch_memory(RP_EDMAC_SETSIZE);
+    rp_trail("hw pack: back to 14 bit, field %d, unpatch %X", MEM(UNCACHEABLE(RP_PACK_FIELD)), r);
+    rp_hw_on = 0;
+}
+
 static void rp_rec_test(void)
 {
     if (rp_busy) return;
@@ -1462,6 +1620,17 @@ static void rp_rec_test(void)
         /* v18: pacing honoured (frames not kept go into a free buffer that is reused) */
     }
 
+    /* v22: hardware packing (zero-copy only). The black level is measured
+     * while Canon still writes 14 bit; header and the check need it. */
+    int black14 = rp_black(g.buf, g.pitch, g.x1, g.y1, g.h);
+    int hw = 0;
+    if (zc && rp_rec_hw && rp_bits_tab[rp_rec_bits] != 14)
+    {
+        int hb = rp_bits_tab[rp_rec_bits];
+        if (rp_hw_enable(f, hb, black14, g.pitch) == 0) { hw = 1; bits = hb; cpitch = g.w * hb / 8; }
+        else rp_trail("hw pack: not used, zero-copy stays 14 bit");
+    }
+
     /* measure the real LV frame rate (v9 MLV: 23.98 fps in movie mode;
      * D128 guesses of 20/25 were wrong) */
     {
@@ -1474,6 +1643,10 @@ static void rp_rec_test(void)
             rp_lv_fps1000 = (int)((uint64_t)(c2 - c1) * 1000000000ull / (u2 - u1));
         rp_trail("LV rate: %d ticks in %d us = %d mfps", c2 - c1, (int)(u2 - u1), rp_lv_fps1000);
     }
+    /* v22: sensor frame-timer registers (addresses from Bilal Fakhouri's M50 fps
+     * commit), READ ONLY: per movie mode values for later crop/fps work */
+    rp_trail("FPS timers: A %d (A+4 %d) B %d, LV %d mfps", get_fps_register_a(), get_fps_register_a_default(),
+             get_fps_register_b(), rp_lv_fps1000);
     int fbytes = cpitch * ch;
     int nframes = rp_rec_frames_tab[rp_rec_frames];
     int until_half = (nframes == 0);
@@ -1515,7 +1688,7 @@ static void rp_rec_test(void)
     int est_bytes = zc ? RP_ZC_HDR + zc_dlen : rp_rec_slot_bytes;
     my_fprintf(f, "rec: crop %dx%d at (%d,%d) of %dx%d, %d bit, keep 1/%d, %d B/frame, %d slots, %d frames, %s, est %d.%02d fps\n",
                cw, ch, cx, cy, g.w, g.h, bits, skip, fbytes, nslots, nframes,
-               zc ? "ZERO-COPY (rows written from redirect buffers)" : rp_rec_cached ? "cached copy" : "uncached copy",
+               zc ? (hw ? "ZERO-COPY + HARDWARE PACK (Canon packs the rows)" : "ZERO-COPY (rows written from redirect buffers)") : rp_rec_cached ? "cached copy" : "uncached copy",
                rp_est_fps100(est_bytes) / 100, rp_est_fps100(est_bytes) % 100);
     if (nslots < 2)
     {
@@ -1573,7 +1746,7 @@ static void rp_rec_test(void)
         ri->raw_info.pitch = cpitch;
         ri->raw_info.frame_size = fbytes;
         ri->raw_info.bits_per_pixel = bits;
-        ri->raw_info.black_level = rp_black(g.buf, g.pitch, g.x1, g.y1, g.h) >> (14 - bits);
+        ri->raw_info.black_level = black14 >> (14 - bits);
         ri->raw_info.white_level = RP_WHITE_LEVEL >> (14 - bits);
         ri->raw_info.cfa_pattern = 0x02010100;
         ri->raw_info.exposure_bias[0] = 0;
@@ -1664,7 +1837,7 @@ static void rp_rec_test(void)
     }
     if (zc && !zc_fail)
     {
-        rp_zc_off = cy * g.pitch;
+        rp_zc_off = cy * cpitch;   /* v22: cpitch = Canon row size (3668 B at 14 bit, less with hw packing) */
         rp_rec_zc_run = 1;
         if (f) my_fprintf(f, "zero-copy: rows %d..%d, %d B data + %d B header per frame, %d buffers\n",
                           cy, cy + ch - 1, zc_dlen, RP_ZC_HDR, rp_rd_n);
@@ -1967,6 +2140,7 @@ static void rp_rec_test(void)
 out:
     rp_trail("cleanup");
     rp_rd_stop(f);      /* v14: Canon back on its own buffer before anything is freed */
+    rp_hw_disable();    /* v22: packing back to Canon's 14 bit once the redirect is gone */
     rp_rec_zc_run = 0;
     rp_rec_stop = 1;
     if (rp_rec_file)
@@ -2163,6 +2337,14 @@ static struct menu_entry rv_menu[] = {
                 .update = rv_est_update,
                 .help   = "Needs redirect ON. 2096 wide (88 black cols), 14-bit, no CPU copy.",
                 .help2  = "Height from Resolution. Frame rate setting applies (Full = max).",
+            },
+            {
+                .name   = "Zero-copy HW 10/12-bit (exp.)",
+                .priv   = &rv_hw,
+                .max    = 1,
+                .update = rv_est_update,
+                .help   = "With zero-copy + Bit depth 12/10: Canon packs the rows (Bilal's method).",
+                .help2  = "Checked on the black rows first; on mismatch it records 14-bit.",
             },
             {
                 .name   = "Card write size (exp.)",
