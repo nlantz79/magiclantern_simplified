@@ -5757,6 +5757,9 @@ static void menu_open()
     customize_mode = 0;
     menu_help_active = 0;
     keyrepeat = 0;
+#ifdef CONFIG_M50
+    { extern void m50_menu_dlg_latch(void); m50_menu_dlg_latch(); }
+#endif
     menu_shown = 1;
     //~ menu_hidden_should_display_help = 0;
     if (lv)

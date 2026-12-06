@@ -1425,15 +1425,23 @@ CONFIG_INT("m50.menu.dlg", m50_menu_dlg, 0);
  * the ML menu is open in LV (menu.c). */
 CONFIG_INT("m50.menu.keepalive", m50_menu_keepalive, 1);
 
+static const int m50_menu_modes[] = { 0x63, GUIMODE_MENU, GUIMODE_PLAY, 0x64, 0x65, 0x66, 0x68 };
+static int m50_menu_latched = 0;
 int m50_menu_dlg_mode(void)
 {
     /* v10: latched while the ML menu is open. v9 compared the live setting, so
      * changing the backing option in the open menu made Canon's mode "wrong"
      * and ML closed its own menu at once (MENUEVT: close reason 0x20063). */
-    static const int modes[] = { 0x63, GUIMODE_MENU, GUIMODE_PLAY, 0x64, 0x65, 0x66, 0x68 };
-    static int latched = 0;
-    if (!gui_menu_shown()) latched = COERCE(m50_menu_dlg, 0, COUNT(modes) - 1);
-    return modes[latched];
+    /* v12 fix: v10/v11 latched only while !gui_menu_shown(), but menu_open()
+     * sets menu_shown before asking for the mode, so the latch never updated
+     * and 0x63 was always used (probe11 MENUEVT: want = 63 in every session).
+     * menu.c now calls m50_menu_dlg_latch() before menu_shown = 1. */
+    return m50_menu_modes[m50_menu_latched];
+}
+
+void m50_menu_dlg_latch(void)
+{
+    m50_menu_latched = COERCE(m50_menu_dlg, 0, (int)COUNT(m50_menu_modes) - 1);
 }
 
 static struct menu_entry rp_menu[] = {
