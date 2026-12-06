@@ -136,8 +136,8 @@ SECTIONS
 #if defined(CONFIG_M50_110)
     /* Canon user_mem on the M50 is 0x114920 bytes from 0xdc870; boot needs at
      * least MINIMUM_USER_MEM_LEFT (0x80010) of it left after ML's reservation.
-     * Limit leaves ~8 KB of margin. Over this the camera hangs at boot. */
-    ASSERT(_bss_end <= 0x16C000, "ML image+bss too big for the M50 reserved memory: camera would not boot")
+     * Limit 0x170000 leaves ~4 KB of margin (CRX probe build uses 2 extra MMU pages). Over this the camera hangs at boot. */
+    ASSERT(_bss_end <= 0x170000, "ML image+bss too big for the M50 reserved memory: camera would not boot")
 #endif
 
     /* debug info copied from gcc 5.2's default linker script */

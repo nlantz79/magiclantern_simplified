@@ -2466,9 +2466,6 @@ static inline uint32_t cx_cpu(uint32_t a) { return (a & 0x3FFFFFFF) | 0x40000000
 static volatile uint32_t cx_inj_lo, cx_inj_hi, cx_inj_size;
 static volatile int cx_inj_armed, cx_inj_hit, cx_inj_calls;
 static volatile uint32_t cx_inj_seen_cnt = 0xFFFF, cx_inj_seen_e0[4];
-static struct patch cx_hook_patch;
-static uint8_t cx_hook_code[8];
-static int cx_hook_on;
 
 void cx_cbr_adjust(uint32_t mgr, uint32_t *tab)
 {
@@ -2509,17 +2506,102 @@ void __attribute__((noinline, naked, aligned(4))) cx_cbr_hook(void)
         ".ltorg\n");
 }
 
+/* ---- v23: trace hooks ---------------------------------------------------------------
+ * v22 showed the CBR is never called, so the failure is upstream. Four more 8-byte hooks (same method as
+ * the CBR hook) record, into a small RAM ring that is dumped after the test, whether
+ *   1 algsmgr's task entered algsmgrStartEncode (E024BBA4):   r0 mgr, r1 request, mgr+0x150, +0xEC, +0xF0
+ *   2 it asked Canon's RscMgr for memory (E0571974, inside the request builder E0571970): cbr1, ctx, cbr2
+ *   3 RscMgr's dispatcher (E051FADA) received a type 0x47 message: RscMgr arg, message, state (+0x150)
+ *   4 the CBR was reached (E024B756)
+ * Nothing is changed by 1-3 (the replaced instructions are redone); they only record. */
+#define CX_TR_N 48
+static volatile uint32_t cx_tr[CX_TR_N][9];
+static volatile int cx_tr_n;
+
+void cx_trace_hit(uint32_t *regs, uint32_t id)
+{
+    uint32_t a = regs[0], b = regs[1], c = regs[2], x = 0, y = 0, z = 0;
+    if (id == 3)
+    {
+        if (!rp_valid_ram_ptr(b) || MEM(b + 8) != 0x47) return;
+        x = rp_valid_ram_ptr(a) ? MEM(a + 0x150) : 0xFFFFFFFF;
+        y = MEM(b + 0xC); z = MEM(b + 0x10);
+    }
+    else if (id == 1 && rp_valid_ram_ptr(a))
+    {
+        x = MEM(a + 0x150); y = MEM(a + 0xEC); z = MEM(a + 0xF0);
+    }
+    int i = cx_tr_n;
+    if (i >= CX_TR_N) return;
+    cx_tr_n = i + 1;
+    cx_tr[i][0] = get_ms_clock(); cx_tr[i][1] = id; cx_tr[i][2] = a; cx_tr[i][3] = b; cx_tr[i][4] = c;
+    cx_tr[i][5] = x; cx_tr[i][6] = y; cx_tr[i][7] = z; cx_tr[i][8] = regs[12];
+}
+
+#define CX_TRAMP_HEAD(id) \
+        "push {r0-r11, lr}\n" \
+        "sub  sp, #4\n" \
+        "add  r0, sp, #4\n" \
+        "movs r1, #" #id "\n" \
+        "ldr  r3, =cx_trace_hit\n" \
+        "blx  r3\n" \
+        "add  sp, #4\n" \
+        "pop  {r0-r11, lr}\n"
+
+/* 1: E024BBA4: push.w {r4-r8,sb,lr}; mov r6,r1; sub sp,#0x1c  -> E024BBAC */
+void __attribute__((noinline, naked, aligned(4))) cx_hook_1(void)
+{
+    asm volatile(CX_TRAMP_HEAD(1)
+        ".inst.w 0xE92D43F0\n"
+        ".inst.n 0x460E\n"
+        ".inst.n 0xB087\n"
+        "ldr pc, =0xE024BBAD\n"
+        ".ltorg\n");
+}
+/* 2: E0571974: mov r5,r0; mov.w r6,#0x140; mov sb,r2  -> E057197C */
+void __attribute__((noinline, naked, aligned(4))) cx_hook_2(void)
+{
+    asm volatile(CX_TRAMP_HEAD(2)
+        ".inst.n 0x4605\n"
+        ".inst.w 0xF44F76A0\n"
+        ".inst.n 0x4691\n"
+        "ldr pc, =0xE057197D\n"
+        ".ltorg\n");
+}
+/* 3: E051FADA: push {r3-r7,lr}; mov r6,r0; ldr r7,=0x65C4 (literal of the original); mov r4,r1  -> E051FAE2 */
+void __attribute__((noinline, naked, aligned(4))) cx_hook_3(void)
+{
+    asm volatile(CX_TRAMP_HEAD(3)
+        ".inst.n 0xB5F8\n"
+        ".inst.n 0x4606\n"
+        "ldr r7, =0x65C4\n"
+        ".inst.n 0x460C\n"
+        "ldr pc, =0xE051FAE3\n"
+        ".ltorg\n");
+}
+
+#define CX_NHOOKS 4
+static struct patch cx_hook_patch[CX_NHOOKS];
+static uint8_t cx_hook_code[CX_NHOOKS][8];
+static int cx_hook_on;
+
 static int cx_hook_install(void)
 {
-    struct function_hook_patch fp = {
-        .patch_addr = CX_A_CBR,
-        .orig_content = { 0x70, 0xB5, 0x04, 0x00, 0x0D, 0x46, 0x06, 0xD1 },
-        .target_function_addr = (uint32_t)cx_cbr_hook,
-        .description = "algsmgr resource CBR",
+    struct function_hook_patch fp[CX_NHOOKS] = {
+        { .patch_addr = CX_A_CBR, .orig_content = { 0x70, 0xB5, 0x04, 0x00, 0x0D, 0x46, 0x06, 0xD1 },
+          .target_function_addr = (uint32_t)cx_cbr_hook, .description = "algsmgr resource CBR" },
+        { .patch_addr = 0xE024BBA4, .orig_content = { 0x2D, 0xE9, 0xF0, 0x43, 0x0E, 0x46, 0x87, 0xB0 },
+          .target_function_addr = (uint32_t)cx_hook_1, .description = "algsmgrStartEncode (task side) trace" },
+        { .patch_addr = 0xE0571974, .orig_content = { 0x05, 0x46, 0x4F, 0xF4, 0xA0, 0x76, 0x91, 0x46 },
+          .target_function_addr = (uint32_t)cx_hook_2, .description = "RscMgr request builder trace" },
+        { .patch_addr = 0xE051FADA, .orig_content = { 0xF8, 0xB5, 0x06, 0x46, 0x74, 0x4F, 0x0C, 0x46 },
+          .target_function_addr = (uint32_t)cx_hook_3, .description = "RscMgr dispatcher trace" },
     };
-    memset(&cx_hook_patch, 0, sizeof(cx_hook_patch));
-    if (convert_f_patch_to_patch(&fp, &cx_hook_patch, cx_hook_code)) return -1;
-    int r = apply_patches(&cx_hook_patch, 1);
+    memset(cx_hook_patch, 0, sizeof(cx_hook_patch));
+    cx_tr_n = 0;
+    for (int i = 0; i < CX_NHOOKS; i++)
+        if (convert_f_patch_to_patch(&fp[i], &cx_hook_patch[i], cx_hook_code[i])) return -1;
+    int r = apply_patches(cx_hook_patch, CX_NHOOKS);
     if (r == E_PATCH_OK) cx_hook_on = 1;
     return r == E_PATCH_OK ? 0 : r;
 }
@@ -2529,7 +2611,29 @@ static void cx_hook_remove(void)
     if (!cx_hook_on) return;
     cx_inj_armed = 0;
     unpatch_memory(CX_A_CBR);
+    unpatch_memory(0xE024BBA4);
+    unpatch_memory(0xE0571974);
+    unpatch_memory(0xE051FADA);
     cx_hook_on = 0;
+}
+
+static void cx_rsc_dump(void)
+{   /* read-only: Canon's RscMgr globals (addresses found by the dispatcher/request code) */
+    uint32_t g1 = MEM(0x653C), g2 = MEM(0x51CC);
+    cx_log("RscMgr globals: [0x653C] = %08X, [0x51CC] = %08X", g1, g2);
+    if (rp_valid_ram_ptr(g1))
+        cx_log("  obj1: %08X %08X %08X %08X | +0x150: %08X %08X", MEM(g1), MEM(g1 + 4), MEM(g1 + 8), MEM(g1 + 12), MEM(g1 + 0x150), MEM(g1 + 0x154));
+    if (rp_valid_ram_ptr(g2))
+        cx_log("  obj2: %08X %08X %08X %08X %08X %08X", MEM(g2), MEM(g2 + 4), MEM(g2 + 8), MEM(g2 + 12), MEM(g2 + 16), MEM(g2 + 20));
+}
+
+static void cx_tr_dump(void)
+{
+    int n = cx_tr_n;
+    cx_log("trace ring: %d entries (1 algsmgr task entry, 2 RscMgr request, 3 RscMgr got type 0x47, CBR counted separately)", n);
+    for (int i = 0; i < n && i < CX_TR_N; i++)
+        cx_log("  t=%7u id %u a %08X b %08X c %08X | x %08X y %08X z %08X | lr %08X", cx_tr[i][0], cx_tr[i][1], cx_tr[i][2],
+               cx_tr[i][3], cx_tr[i][4], cx_tr[i][5], cx_tr[i][6], cx_tr[i][7], cx_tr[i][8]);
 }
 
 /* what the manager holds: encoder buffer table as copied by the CBR (mgr+0x154...) */
@@ -2657,7 +2761,7 @@ static void cx_encode_one(void)
     if (rp_busy) return;
     rp_busy = 1;
     uint32_t t0 = get_ms_clock();
-    cx_log("==== v21 CRX encode ONE frame, build %s, lv=%d movie=%d allow=%d", build_version, lv, is_movie_mode(), cx_allow);
+    cx_log("==== v23 CRX encode ONE frame, build %s, lv=%d movie=%d allow=%d", build_version, lv, is_movie_mode(), cx_allow);
     FILE *f = 0;
     int raw_started = 0, rd_started = 0, leak = 0, flag_touched = 0;
     uint32_t mgr = 0;
@@ -2738,8 +2842,36 @@ static void cx_encode_one(void)
     int rc = CX_START(desc, 1, cx_cb, (void *)0x4D35);
     cx_log("StartEncode returned %d", rc);
     if (rc & 1) { snprintf(res, sizeof(res), "StartEncode failed %d", rc); goto out; }
-    int to = take_semaphore(cx_sem, 8000);
+    int to = take_semaphore(cx_sem, 2500);
+    int manual = 0;
+    if (to && cx_inj_calls == 0)
+    {   /* v23: nothing came back from Canon's resource manager. Show what the hooks saw, then (only if algsmgr really sent
+         * its request) answer it ourselves through the very CBR Canon would have called, with our two regions. */
+        cx_log("no resource answer after %d ms: look at what the hooks and the objects show", (int)(get_ms_clock() - te));
+        cx_tr_dump();
+        cx_tab_dump(mgr, "at 2.5 s");
+        cx_rsc_dump();
+        uint32_t rq_cbr = 0, rq_ctx = 0; int rq = 0;
+        for (int i = 0; i < cx_tr_n && i < CX_TR_N; i++) if (cx_tr[i][1] == 2) { rq++; rq_cbr = cx_tr[i][2]; rq_ctx = cx_tr[i][3]; }
+        cx_log("requests seen at E0571970: %d (cbr1 %08X ctx %08X; expected cbr1 %08X ctx %08X)", rq, rq_cbr, rq_ctx, CX_A_CBR | 1, mgr);
+        if (rq == 1 && rq_ctx == mgr && (rq_cbr & ~1u) == CX_A_CBR)
+        {
+            static uint32_t tab[0x248 / 4];
+            memset(tab, 0, sizeof(tab));
+            tab[0x000 / 4] = olo; tab[0x090 / 4] = ohi; tab[0x120 / 4] = CX_OUT_BYTES; tab[0x1B0 / 4] = 0;
+            tab[0x240 / 4] = 1; tab[0x244 / 4] = 1;
+            cx_log("answering the request ourselves: CBR %08X(ctx %08X, table with our 2 regions)", rq_cbr, rq_ctx);
+            ((void (*)(uint32_t, uint32_t *))rq_cbr)(rq_ctx, tab);
+            manual = 1;
+            cx_log("CBR returned; waiting for the encoder (5.5 s)");
+        }
+        else cx_log("not answering: request not seen exactly once with the expected callback/context");
+        to = take_semaphore(cx_sem, 5500);
+    }
     uint32_t enc_ms = get_ms_clock() - te;
+    cx_tr_dump();
+    cx_rsc_dump();
+    cx_log("manual answer given: %d", manual);
     cx_log("resource CBR: called %d times, table count seen %d (first entry %08X %08X %08X %08X), our table used %d times",
            cx_inj_calls, cx_inj_seen_cnt, cx_inj_seen_e0[0], cx_inj_seen_e0[1], cx_inj_seen_e0[2], cx_inj_seen_e0[3], cx_inj_hit);
     cx_tab_dump(mgr, "after");

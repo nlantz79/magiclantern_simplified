@@ -39,7 +39,10 @@
 #else
 #define MMU_SPACE_SECTION
 #endif
-static uint8_t generic_mmu_space[MMU_PAGE_SIZE + MMU_L1_TABLE_SIZE
+#ifndef M50_MMU_EXTRA_PAGES
+#define M50_MMU_EXTRA_PAGES 0   /* more 64 kB remap pages = more simultaneous ROM patches in distinct 64 kB ranges */
+#endif
+static uint8_t generic_mmu_space[MMU_PAGE_SIZE * (1 + M50_MMU_EXTRA_PAGES) + MMU_L1_TABLE_SIZE
                                  + 0x300 + MMU_L2_TABLE_SIZE
                                  + sizeof(struct mmu_L2_page_info)]
                MMU_SPACE_SECTION

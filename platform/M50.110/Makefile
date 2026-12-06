@@ -25,6 +25,8 @@ CFLAGS_PLATFORM = -mthumb -mlong-calls
 # MMU space (-DM50_BSS_SPLIT) so the reservation stays at the old size.
 ifeq ($(CRX),1)
 CFLAGS_PLATFORM += -DM50_WITH_CRX
+# v23 trace probe patches ROM in 3 different 64 KB ranges at once (algsmgr, RscMgr, request builder)
+CFLAGS_PLATFORM += -DM50_MMU_EXTRA_PAGES=2
 SPLIT = 1
 endif
 # SPLIT=1: bss split around the 64 KB-aligned MMU space (see src/magiclantern.lds.S)
