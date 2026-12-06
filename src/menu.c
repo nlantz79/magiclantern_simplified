@@ -5827,6 +5827,16 @@ menu_task( void* unused )
                     COERCE(100 + keyrep_countdown*5, 20, 100)
                 :   /* otherwise (no keys held) */
                     (transparent_menu_magic_zoom ? 2000 : 500 );
+#ifdef CONFIG_M50
+        /* Nick's fork v9: when the ML menu shares Canon's menu/play screen
+         * (outside LV, or "Canon menu"/"Play" backing), Canon repaints its own
+         * screen into the same MARV about once a second and it shows through
+         * until our next redraw ("flashes every second"). Redraw every 150 ms
+         * instead of 500 ms so the flash is much shorter. */
+        if (!keyrepeat_active && menu_shown &&
+            (CURRENT_GUI_MODE == GUIMODE_MENU || CURRENT_GUI_MODE == GUIMODE_PLAY))
+            dt = 150;
+#endif
 
         int rc = take_semaphore( gui_sem, dt );
 #ifdef CONFIG_M50

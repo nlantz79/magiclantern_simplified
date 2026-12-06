@@ -43,10 +43,14 @@
 // skip RECORDING variant for now
 /* Nick's fork: backing dialog selectable for menu-timeout testing,
  * 0 = 0x63 (original), 1 = Canon menu, 2 = Play (raw_probe.c, m50.menu.dlg) */
+/* v9: SetGUIRequestMode (0xe0519d94) treats 0x63..0x79 as one class of LV
+ * dialogs (same NotifyGUIEvent 9 path), so 0x64/0x65/0x66/0x68 are offered
+ * as alternatives to 0x63, whose OSD vanishes after ~4 s. Unverified. */
 #ifndef __ASSEMBLER__
 extern int m50_menu_dlg;
+extern int m50_menu_dlg_mode(void);
 #endif
-#define GUIMODE_ML_MENU (lv ? (m50_menu_dlg == 1 ? GUIMODE_MENU : m50_menu_dlg == 2 ? GUIMODE_PLAY : 0x63) : GUIMODE_MENU)
+#define GUIMODE_ML_MENU (lv ? m50_menu_dlg_mode() : GUIMODE_MENU)
 //#define GUIMODE_ML_MENU (RECORDING ? 0 : lv ? 0x63 : GUIMODE_MENU)
 
 

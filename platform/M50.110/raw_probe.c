@@ -64,6 +64,21 @@
 
 static int rp_enable_lv_raw = 0;    /* NOT persisted, always OFF at boot */
 static int rp_busy = 0;
+
+/* v9: a probe action started from the ML menu runs while the menu is still
+ * open. With "Canon menu"/"Play" backing (m50.menu.dlg = 1/2) Canon leaves
+ * LiveView behind the ML menu, so lv == 0 and every LV test refused with
+ * "enter LiveView first". Close the ML menu and wait for LV to come back. */
+extern int m50_menu_dlg;
+static int rp_need_lv(void)
+{
+    if (lv) return 1;
+    if (!gui_menu_shown()) return 0;
+    gui_stop_menu();
+    for (int i = 0; i < 40 && !lv; i++) msleep(100);    /* up to 4 s */
+    if (lv) msleep(500);                                 /* let LV settle */
+    return lv;
+}
 static int rp_lv_raw_on = 0;
 
 static FILE *rp_open_log(void)
@@ -110,7 +125,7 @@ static void rp_sample_globals(void)
     if (rp_busy) return;
     rp_busy = 1;
 
-    if (!lv)
+    if (!rp_need_lv())
     {
         NotifyBox(3000, "RAW probe: enter LiveView first");
         rp_busy = 0;
@@ -204,7 +219,7 @@ static void rp_dump_buffer(void)
     if (rp_busy) return;
     rp_busy = 1;
 
-    if (!lv)
+    if (!rp_need_lv())
     {
         NotifyBox(3000, "RAW probe: enter LiveView first");
         rp_busy = 0;
@@ -437,7 +452,7 @@ static void rp_save_dng(void)
 {
     if (rp_busy) return;
     rp_busy = 1;
-    if (!lv)
+    if (!rp_need_lv())
     {
         NotifyBox(3000, "RAW probe: enter LiveView first");
         rp_busy = 0;
@@ -554,7 +569,7 @@ static void rp_snapshot(void)
 {
     if (rp_busy) return;
     rp_busy = 1;
-    if (!lv)
+    if (!rp_need_lv())
     {
         NotifyBox(3000, "RAW probe: enter LiveView first");
         rp_busy = 0;
@@ -652,7 +667,7 @@ static void rp_spotmeter(void)
 {
     if (rp_busy) return;
     rp_busy = 1;
-    if (!lv)
+    if (!rp_need_lv())
     {
         NotifyBox(3000, "RAW probe: enter LiveView first");
         rp_busy = 0;
@@ -734,20 +749,27 @@ static void rp_dumpf(void)
 /* v5 allocated up to 24 slots "until fio_malloc fails" (~87 MB): that drains
  * the shoot memory / system heap Canon needs in LiveView and is the prime
  * suspect for the freeze + reboot on Nick's camera. Keep the ring small. */
-#define RP_REC_SLOTS    3
+/* v9: 3 x 1.6 MB (5 MB) ran clean on Nick's camera. Allow up to 8 slots but
+ * keep the whole ring under a 16 MB budget (far below the ~87 MB that
+ * crashed v5). 720p -> 8 slots (12.9 MB), 1080p -> 4 slots (14.5 MB). */
+#define RP_REC_SLOTS    8
+#define RP_REC_BUDGET   (16 * 1024 * 1024)
+#define RP_ALIGN        512     /* card sector: every write starts and ends aligned */
 #define RP_TRAIL        "ML/LOGS/RECTRAIL.LOG"
 
 static int rp_rec_res = 3;      /* 0 full buffer, 1 active, 2 1920x1080, 3 1280x720, 4 640x360 */
 static int rp_rec_frames = 0;   /* index into rp_rec_frames_tab */
 static int rp_rec_to_card = 0;  /* 0: RAM only (no file), 1: also write MLV */
-static int rp_rec_cached = 0;   /* 0 uncached memcpy (proven), 1 cached + cache maintenance */
-static const int rp_rec_frames_tab[] = { 10, 30, 60, 120, 240 };
+static int rp_rec_cached = 1;   /* 0 uncached memcpy, 1 cached (v8: 29-38 ms/frame at 720p, stable) */
+/* 0 = until half-shutter (10 min / 3.9 GB safety caps) */
+static const int rp_rec_frames_tab[] = { 10, 30, 60, 100, 240, 0 };
 
 static volatile int rp_rec_head, rp_rec_tail;   /* ring: producer head, writer tail */
 static volatile int rp_rec_stop, rp_rec_wr_done, rp_rec_wr_err;
 static volatile uint32_t rp_rec_written_bytes;
 static volatile int rp_rec_write_ms;
 static void *rp_rec_slot[RP_REC_SLOTS];
+static int rp_rec_nslots = 1;
 static int rp_rec_slot_bytes;
 static FILE *rp_rec_file;
 
@@ -801,7 +823,7 @@ static void rp_rec_writer(void *unused)
             msleep(5);
             continue;
         }
-        int i = rp_rec_tail % RP_REC_SLOTS;
+        int i = rp_rec_tail % rp_rec_nslots;
         mlv_vidf_hdr_t *v = rp_rec_slot[i];
         int t0 = get_ms_clock();
         int n = rp_write_chunked(rp_rec_file, v, v->blockSize);
@@ -823,7 +845,7 @@ static void rp_rec_test(void)
 {
     if (rp_busy) return;
     rp_busy = 1;
-    if (!lv)
+    if (!rp_need_lv())
     {
         NotifyBox(3000, "REC test: enter LiveView first");
         rp_busy = 0;
@@ -867,15 +889,25 @@ static void rp_rec_test(void)
     int cpitch = cw * 7 / 4;
     int fbytes = cpitch * ch;
     int nframes = rp_rec_frames_tab[rp_rec_frames];
+    int until_half = (nframes == 0);
+    if (until_half) nframes = 0x7FFFFFFF;
 
-    rp_rec_slot_bytes = sizeof(mlv_vidf_hdr_t) + fbytes;
-    rp_trail("crop %dx%d at %d,%d, %d B/frame, alloc %d x %d B", cw, ch, cx, cy, fbytes, RP_REC_SLOTS, rp_rec_slot_bytes);
-    for (nslots = 0; nslots < RP_REC_SLOTS; nslots++)
+    /* v9: VIDF block padded to a 512 B multiple (pad bytes after the image,
+     * inside blockSize, as mlv_lite does) so every card write is sector
+     * aligned; v8 wrote 1612832 B blocks after a 232 B header -> every write
+     * straddled sectors and the card ran at 4.9 MB/s instead of 13.5 MB/s */
+    rp_rec_slot_bytes = (sizeof(mlv_vidf_hdr_t) + fbytes + RP_ALIGN - 1) & ~(RP_ALIGN - 1);
+    int want = COERCE(RP_REC_BUDGET / rp_rec_slot_bytes, 2, RP_REC_SLOTS);
+    rp_trail("crop %dx%d at %d,%d, %d B/frame, alloc %d x %d B", cw, ch, cx, cy, fbytes, want, rp_rec_slot_bytes);
+    for (nslots = 0; nslots < want; nslots++)
     {
         rp_rec_slot[nslots] = fio_malloc(rp_rec_slot_bytes);
         rp_trail("slot %d -> %08X", nslots, rp_rec_slot[nslots]);
         if (!rp_rec_slot[nslots]) break;
+        memset(rp_rec_slot[nslots] + sizeof(mlv_vidf_hdr_t) + fbytes, 0,
+               rp_rec_slot_bytes - sizeof(mlv_vidf_hdr_t) - fbytes);
     }
+    rp_rec_nslots = nslots;
     my_fprintf(f, "rec: crop %dx%d at (%d,%d) of %dx%d, %d B/frame, %d slots, %d frames, %s copy\n",
                cw, ch, cx, cy, g.w, g.h, fbytes, nslots, nframes, rp_rec_cached ? "cached" : "uncached");
     if (nslots < 2)
@@ -910,7 +942,7 @@ static void rp_rec_test(void)
         fh->fileGuid = ((uint64_t)get_us_clock() << 16) ^ rp_ctr();
         fh->fileCount = 1;
         fh->videoClass = MLV_VIDEO_CLASS_RAW;
-        fh->videoFrameCount = nframes;      /* planned; true count is in the log */
+        fh->videoFrameCount = until_half ? 0 : nframes;  /* planned; true count is in the log */
         fh->sourceFpsNom = fps1000;
         fh->sourceFpsDenom = 1000;
 
@@ -949,6 +981,17 @@ static void rp_rec_test(void)
         ri->raw_info.jpeg.width = cw - ri->raw_info.active_area.x1;
         ri->raw_info.jpeg.height = ch - ri->raw_info.active_area.y1;
         int hb = sizeof(*fh) + sizeof(*ri);
+        /* pad the file header to 512 B with a NULL block (MLV skips it) */
+        int pad = (RP_ALIGN - hb % RP_ALIGN) % RP_ALIGN;
+        if (pad && pad < (int)sizeof(mlv_hdr_t)) pad += RP_ALIGN;
+        if (pad)
+        {
+            mlv_hdr_t *nb = (void *)fh + hb;
+            memset(nb, 0, pad);
+            memcpy(nb->blockType, "NULL", 4);
+            nb->blockSize = pad;
+            hb += pad;
+        }
         if (rp_rec_file && FIO_WriteFile(rp_rec_file, fh, hb) != hb)
         {
             NotifyBox(5000, "REC test: header write failed");
@@ -969,11 +1012,15 @@ static void rp_rec_test(void)
     {
         rp_rec_wr_done = 0;
         rp_trail("start writer task");
-        task_create("rp_rec_wr", 0x1f, 0x2000, rp_rec_writer, 0);
+        task_create("rp_rec_wr", 0x19, 0x2000, rp_rec_writer, 0);
     }
     rp_trail("capture loop");
 
-    NotifyBox(2000, "REC test: recording %d frames (half-shutter stops)", nframes);
+    if (until_half)
+        NotifyBox(2000, "REC test: recording until half-shutter");
+    else
+        NotifyBox(2000, "REC test: recording %d frames (half-shutter stops)", nframes);
+    uint32_t file_bytes = 0;
     int captured = 0, missed = 0, ring_full = 0, copy_ms = 0, max_copy = 0, torn = 0;
     uint32_t last = rp_ctr(), first_ctr = 0;
     int t_start = get_ms_clock();
@@ -982,6 +1029,7 @@ static void rp_rec_test(void)
     {
         if (get_halfshutter_pressed() || rp_rec_wr_err || !lv) break;
         if (get_ms_clock() - t_start > 600000) break;   /* 10 min safety */
+        if (rp_rec_file && file_bytes > 4000u * 1024 * 1024 - 2 * rp_rec_slot_bytes) break;  /* FAT32 4 GB */
         uint32_t c = rp_ctr();
         if (c == last)
         {
@@ -996,7 +1044,7 @@ static void rp_rec_test(void)
             ring_full++;
             continue;
         }
-        int i = rp_rec_head % RP_REC_SLOTS;
+        int i = rp_rec_head % rp_rec_nslots;
         mlv_vidf_hdr_t *v = rp_rec_slot[i];
         memset(v, 0, sizeof(*v));
         memcpy(v->blockType, "VIDF", 4);
@@ -1033,11 +1081,14 @@ static void rp_rec_test(void)
         if (rp_ctr() != c) torn++;          /* a new frame started during the copy */
         copy_ms += dt;
         max_copy = MAX(max_copy, dt);
-        if (rp_rec_cached) sync_caches();   /* push the slot to RAM before the card DMA */
+        /* the slot is fio_malloc'ed = uncacheable alias, nothing to flush;
+         * only flush if we ever get a cacheable slot */
+        if (rp_rec_cached && !((uint32_t)dst & 0x40000000)) sync_caches();
+        if (rp_rec_file) file_bytes += rp_rec_slot_bytes;
         rp_rec_head++;
         if (!rp_rec_file) rp_rec_tail = rp_rec_head;   /* RAM only: nothing to write */
         captured++;
-        if (captured == 1 || (captured % 10) == 0)
+        if (captured == 1 || (captured % (captured < 100 ? 10 : 100)) == 0)
             rp_trail("frame %d ctr %X copy %d ms", captured, c, dt);
         msleep(1);
     }
@@ -1056,6 +1107,7 @@ static void rp_rec_test(void)
 
     int wkbs = rp_rec_write_ms ? (int)((uint64_t)rp_rec_written_bytes / rp_rec_write_ms) : 0;
     int fps100 = t_cap ? (int)((int64_t)captured * 100000 / t_cap) : 0;
+    if (until_half) nframes = captured;
     my_fprintf(f, "rec: captured %d/%d in %d ms, canon frames %d, missed %d, ring-full %d, torn %d\n",
                captured, nframes, t_cap, canon_frames, missed, ring_full, torn);
     my_fprintf(f, "rec: canon fps x100 %d, captured fps x100 %d, copy avg %d ms max %d ms\n",
@@ -1082,7 +1134,7 @@ out:
     rp_lv_raw_stop(f);
     /* only free the ring once the writer is surely gone */
     if (rp_rec_wr_done)
-        for (int i = 0; i < nslots; i++) fio_free(rp_rec_slot[i]);
+        for (int i = 0; i < nslots; i++) if (rp_rec_slot[i]) { fio_free(rp_rec_slot[i]); rp_rec_slot[i] = 0; }
     if (f) FIO_CloseFile(f);
     rp_trail("=== REC test end");
     rp_busy = 0;
@@ -1118,6 +1170,12 @@ out:
  * persisted so it can be set once even if the menu keeps closing */
 CONFIG_INT("m50.menu.dlg", m50_menu_dlg, 0);
 
+int m50_menu_dlg_mode(void)
+{
+    static const int modes[] = { 0x63, GUIMODE_MENU, GUIMODE_PLAY, 0x64, 0x65, 0x66, 0x68 };
+    return modes[COERCE(m50_menu_dlg, 0, COUNT(modes) - 1)];
+}
+
 static struct menu_entry rp_menu[] = {
     {
         .name   = "M50 RAW probe",
@@ -1129,10 +1187,10 @@ static struct menu_entry rp_menu[] = {
             {
                 .name   = "ML menu backing (test)",
                 .priv   = &m50_menu_dlg,
-                .max    = 2,
-                .choices = CHOICES("LV dialog 0x63", "Canon menu", "Play mode"),
-                .help   = "Canon screen kept behind the ML menu in LiveView.",
-                .help2  = "Try if the ML menu closes by itself. Saved; reboot after.",
+                .max    = 6,
+                .choices = CHOICES("LV dialog 0x63", "Canon menu", "Play mode", "LV dialog 0x64", "LV dialog 0x65", "LV dialog 0x66", "LV dialog 0x68"),
+                .help   = "Canon screen kept behind the ML menu in LiveView. Saved.",
+                .help2  = "Takes effect next time the ML menu opens. 0x64-0x68: untested.",
             },
             {
                 .name   = "Card write speed test",
@@ -1181,8 +1239,9 @@ static struct menu_entry rp_menu[] = {
             {
                 .name   = "REC test: frames",
                 .priv   = &rp_rec_frames,
-                .max    = 4,
-                .choices = CHOICES("10", "30", "60", "120", "240"),
+                .max    = 5,
+                .choices = CHOICES("10", "30", "60", "100", "240", "Until half-press"),
+                .help   = "Until half-press: stops on half-shutter (max 10 min / 3.9 GB).",
             },
             {
                 .name   = "REC test: write to card",
@@ -1197,8 +1256,8 @@ static struct menu_entry rp_menu[] = {
                 .priv   = &rp_rec_cached,
                 .max    = 1,
                 .choices = CHOICES("Uncached", "Cached+flush"),
-                .help2  = "should be much faster -> fewer drops, no tearing. Opt-in.",
-                .help   = "Uncached: proven, ~11 MB/s, frames torn. Cached+flush: experimental,",
+                .help   = "Cached+flush (default): ~30 ms/frame at 720p, no visible tearing.",
+                .help2  = "Uncached: old method, ~145 ms/frame, torn frames.",
             },
             {
                 .name   = "Start raw REC test",
