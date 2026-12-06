@@ -70,8 +70,8 @@ static FILE *rp_open_log(void)
     FILE *f = FIO_CreateFileOrAppend(RP_LOG);
     if (f)
     {
-        my_fprintf(f, "\n===== %s, t=%d ms, lv=%d movie=%d dispsize=%d rec=%d =====\n",
-                   build_version, get_ms_clock(), lv, is_movie_mode(),
+        my_fprintf(f, "\n===== %s, t=%d ms, lv=%d movie=%d shootmode=%X dispsize=%d rec=%d =====\n",
+                   build_version, get_ms_clock(), lv, is_movie_mode(), shooting_mode,
                    lv_dispsize, RECORDING ? 1 : 0);
     }
     return f;
@@ -354,6 +354,9 @@ static int rp_px14(uint32_t buf, int pitch, int x, int y)
  * "Log Canon raw state" is for.
  */
 #define RP_CANON_RAW_STATE  0x12748
+#define RP_DNG_FILE         "ML/LOGS/M50RAW.DNG"
+#define RP_FRAME_FILE       "ML/LOGS/M50FRM.RAW"
+#define RP_CHUNK_1M         (1024 * 1024)
 #define RP_CS(off)          MEM(UNCACHEABLE(RP_CANON_RAW_STATE + (off)))
 
 struct rp_geom
@@ -495,12 +498,45 @@ static void rp_save_dng(void)
     raw_info.cfa_pattern = 0x02010100;
 
     NotifyBox(10000, "DNG: writing %dx%d...", g.w, g.h);
-    int ok = save_dng("M50RAW.DNG", &raw_info);
+    /* v4: save next to the other probe files (ML/LOGS is known writable) */
+    int ok = save_dng(RP_DNG_FILE, &raw_info);
     raw_info = saved;
 
-    my_fprintf(f, "dng: %dx%d pitch %d copy %d ms frames %X->%X black=%d white=16383(placeholder) ok=%d -> M50RAW.DNG (card root)\n",
-               g.w, g.h, g.pitch, t1 - t0, c0, c1, black, ok);
-    NotifyBox(5000, ok ? "DNG saved: M50RAW.DNG (%dx%d)" : "DNG FAILED (%dx%d)", g.w, g.h);
+    my_fprintf(f, "dng: %dx%d pitch %d copy %d ms frames %X->%X black=%d white=16383(placeholder) ok=%d err=%d ret=%d pos=%d -> %s\n",
+               g.w, g.h, g.pitch, t1 - t0, c0, c1, black, ok,
+               dng_last_error, dng_last_ret, dng_last_pos, RP_DNG_FILE);
+    if (ok)
+    {
+        NotifyBox(5000, "DNG saved: ML/LOGS/M50RAW.DNG (%dx%d)", g.w, g.h);
+    }
+    else
+    {
+        /* fallback: plain frame dump in 1 MB writes (the path the snapshot
+         * already proved), so the run isn't wasted; converted on the PC.
+         * if err=5 the data is already byte-reversed (DNG order). */
+        int fw = 0;
+        FILE *d = FIO_CreateFile(RP_FRAME_FILE);
+        if (d)
+        {
+            for (int pos = 0; pos < size; pos += RP_CHUNK_1M)
+            {
+                int n = MIN(RP_CHUNK_1M, size - pos);
+                int r = FIO_WriteFile(d, copy + pos, n);
+                if (r != n)
+                {
+                    my_fprintf(f, "frame: write at %d returned %d\n", pos, r);
+                    break;
+                }
+                fw += n;
+            }
+            FIO_CloseFile(d);
+        }
+        my_fprintf(f, "frame fallback: %s %d/%d bytes, %dx%d pitch %d swapped=%d\n",
+                   d ? RP_FRAME_FILE : "CREATE FAILED", fw, size, g.w, g.h, g.pitch,
+                   dng_last_error == 5);
+        NotifyBox(6000, "DNG FAILED err=%d ret=%d; frame %s", dng_last_error, dng_last_ret,
+                  fw == size ? "saved as M50FRM.RAW" : "not saved");
+    }
 
 out:
     rp_lv_raw_stop(f);
@@ -714,7 +750,7 @@ static struct menu_entry rp_menu[] = {
                 .priv   = rp_save_dng,
                 .select = run_in_separate_task,
                 .icon_type = IT_ACTION,
-                .help   = "One LiveView raw frame -> M50RAW.DNG on the card root.",
+                .help   = "One LiveView raw frame -> ML/LOGS/M50RAW.DNG.",
                 .help2  = "Uses Canon's width/height. White level is a placeholder.",
             },
             {

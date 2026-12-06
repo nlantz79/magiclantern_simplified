@@ -734,25 +734,67 @@ static void create_thumbnail(struct raw_info * raw_info)
 //-------------------------------------------------------------------
 // Write DNG header, thumbnail and data to file
 
+/* diagnostics for the last save_dng() call (0 = ok):
+ * 1 create failed, 2 header/thumbnail alloc failed, 3 header write,
+ * 4 thumbnail write, 5 raw data write; dng_last_ret = bytes returned by
+ * the failing write (or -1), dng_last_pos = raw bytes written before it */
+int dng_last_error = 0;
+int dng_last_ret = 0;
+int dng_last_pos = 0;
+
+/* raw data is written in chunks: some cameras (e.g. M50) seem to reject
+ * multi-MB single writes; 1 MB writes are known to work there */
+#define DNG_WRITE_CHUNK (1024 * 1024)
+
 static int32_t write_dng(FILE* fd, struct raw_info * raw_info) 
 {
     create_dng_header(raw_info);
     char* rawadr = (void*)raw_info->buffer;
 
-    if (dng_header_buf)
+    if (!dng_header_buf)
     {
-        create_thumbnail(raw_info);
-        if (write(fd, dng_header_buf, dng_header_buf_size) != dng_header_buf_size) return 0;
-        if (write(fd, thumbnail_buf, dng_th_width*dng_th_height*3) != dng_th_width*dng_th_height*3) return 0;
-
-        if (!is_lossless_jpeg(raw_info))
-        {
-            reverse_bytes_order(UNCACHEABLE(rawadr), camera_sensor.raw_size);
-        }
-        if (write(fd, UNCACHEABLE(rawadr), camera_sensor.raw_size) != camera_sensor.raw_size) return 0;
-
-        free_dng_header();
+        dng_last_error = 2;
+        dng_last_ret = -1;
+        return 0;
     }
+
+    create_thumbnail(raw_info);
+    int32_t r = write(fd, dng_header_buf, dng_header_buf_size);
+    if (r != dng_header_buf_size)
+    {
+        dng_last_error = 3; dng_last_ret = r;
+        free_dng_header();
+        return 0;
+    }
+    r = write(fd, thumbnail_buf, dng_th_width*dng_th_height*3);
+    if (r != dng_th_width*dng_th_height*3)
+    {
+        dng_last_error = 4; dng_last_ret = r;
+        free_dng_header();
+        return 0;
+    }
+
+    if (!is_lossless_jpeg(raw_info))
+    {
+        reverse_bytes_order(UNCACHEABLE(rawadr), camera_sensor.raw_size);
+    }
+
+    int32_t pos = 0;
+    while (pos < camera_sensor.raw_size)
+    {
+        int32_t n = MIN(DNG_WRITE_CHUNK, camera_sensor.raw_size - pos);
+        r = write(fd, UNCACHEABLE(rawadr + pos), n);
+        if (r != n)
+        {
+            dng_last_error = 5; dng_last_ret = r; dng_last_pos = pos;
+            free_dng_header();
+            return 0;
+        }
+        pos += n;
+    }
+    dng_last_pos = pos;
+
+    free_dng_header();
     return 1;
 }
 
@@ -777,8 +819,16 @@ int save_dng(char* filename, struct raw_info * raw_info)
     raw_info->jpeg.height = raw_info->height;
     #endif
     
+    dng_last_error = 0;
+    dng_last_ret = 0;
+    dng_last_pos = 0;
     FILE* f = FIO_CreateFile(filename);
-    if (!f) return 0;
+    if (!f)
+    {
+        dng_last_error = 1;
+        dng_last_ret = -1;
+        return 0;
+    }
     int32_t ok = write_dng(f, raw_info);
     FIO_CloseFile(f);
     if (!ok)

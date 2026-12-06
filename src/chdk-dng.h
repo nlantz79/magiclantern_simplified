@@ -17,3 +17,8 @@ void dng_set_wbgain(int32_t gain_r_n, int32_t gain_r_d, int32_t gain_g_n, int32_
 void dng_set_datetime(char *datetime, char *subsectime);
 
 #endif // __CHDK_DNG_H_
+
+/* diagnostics for the last save_dng() call, see chdk-dng.c */
+extern int dng_last_error;
+extern int dng_last_ret;
+extern int dng_last_pos;
