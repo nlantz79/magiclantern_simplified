@@ -2373,6 +2373,7 @@ static struct menu_entry rv_menu[] = {
     },
 };
 
+#ifdef M50_WITH_CRX
 /* ==================================================================================
  * v21: Canon CRX (CR3 lossless) encoder probe, DIGIC 8 / M50 fw 1.1.0
  *
@@ -2876,6 +2877,8 @@ out:
     rp_busy = 0;
 }
 
+#endif /* M50_WITH_CRX */
+
 static MENU_UPDATE_FUNC(rp_mp_menu_update)
 {
     MENU_SET_VALUE("SM %X S2 %X ST %X LMS %X mv %d", rp_mp_val[0][0], rp_mp_val[1][0],
@@ -3069,6 +3072,7 @@ static struct menu_entry rp_menu[] = {
                 .help   = "Turns raw stream on and shows live raw levels of the",
                 .help2  = "centre for ~10 s. Point at bright/dark things.",
             },
+#ifdef M50_WITH_CRX
             {
                 .name   = "CRX probe: allow encoder",
                 .priv   = &cx_allow,
@@ -3092,6 +3096,7 @@ static struct menu_entry rp_menu[] = {
                 .help   = "Redirect on, freeze one LV frame, compress it with Canon's encoder,",
                 .help2  = "save ML/LOGS/CRXENC.BIN + CRXRAW.BIN. Needs allow switch + LiveView.",
             },
+#endif
             {
                 .name   = "Dump Canon debug log",
                 .priv   = rp_dumpf,

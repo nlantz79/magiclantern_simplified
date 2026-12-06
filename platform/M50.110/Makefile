@@ -16,6 +16,13 @@ RESTARTSTART = 0xdc870
 
 # Cortex A9, binaries loaded as Thumb
 CFLAGS_PLATFORM = -mthumb -mlong-calls
+
+# CRX (lossless CR3) probe code: off by default. It pushed the image over a 64 KB
+# boundary (bss moved 0x120000 -> 0x130000, 64 KB more reserved memory) in the
+# build that did not boot. Build with `make CRX=1` to include it.
+ifeq ($(CRX),1)
+CFLAGS_PLATFORM += -DM50_WITH_CRX
+endif
 PLATFORM_ARCH = armv7-a
 
 ML_BOOT_OBJ = boot-d678.o
