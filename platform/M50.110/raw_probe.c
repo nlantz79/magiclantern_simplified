@@ -1763,7 +1763,11 @@ out:
  * 0x63/0x64/0x65/0x68 Canon repaints our layer (40/40 sampled pixels changed
  * every ~2 s), with 0x66 zero changes. So 0x66 is now index 0 / default, new
  * config key so old saved values (0 = 0x63) don't carry over. */
-CONFIG_INT("m50.menu.dlg2", m50_menu_dlg, 0);
+/* v16: probe15 - Nick's saved m50.menu.dlg2 was 1 (= 0x63) and MENUEVT shows
+ * 0x63 requested in every session, with Canon repainting our layer (X: 40/40
+ * samples changed every ~2 s) = the "flashing Canon screens". Reset to 0x66
+ * with a new key; the other backings are now marked as flashing tests. */
+CONFIG_INT("m50.menu.dlg3", m50_menu_dlg, 0);
 /* v11: MENUEVT (probe10) shows Canon drops the 0x63 dialog to mode 0 exactly
  * ~6.0 s after the last key event in 3 of 3 sessions, despite the 2 s
  * SetGUIRequestMode pokes. Every real key press is preceded by event 0x61,
@@ -1895,7 +1899,7 @@ static struct menu_entry rp_menu[] = {
                 .name   = "ML menu backing (test)",
                 .priv   = &m50_menu_dlg,
                 .max    = 6,
-                .choices = CHOICES("LV dialog 0x66", "LV dialog 0x63", "Canon menu", "Play mode", "LV dialog 0x64", "LV dialog 0x65", "LV dialog 0x68"),
+                .choices = CHOICES("0x66 (default, no flash)", "0x63 (test, flashes)", "Canon menu (test, flashes)", "Play (test)", "0x64 (test, flashes)", "0x65 (test, flashes)", "0x68 (test, flashes)"),
                 .help   = "Canon screen kept behind the ML menu in LiveView. Saved.",
                 .help2  = "Next menu open. 0x66 = default, stays visible (tested). Others get painted over.",
             },

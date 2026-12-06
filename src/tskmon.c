@@ -200,6 +200,14 @@ static void tskmon_stack_checker(struct task *next_task)
             return; // in Play mode, uses 128 of 256, 128 free
         #endif
 
+        #if defined(CONFIG_M50)
+        /* probe15: Canon's own small-stack tasks sit just above the 256 B
+         * threshold (RTCMgr 280 of 512, DOSDriver 292 of 768) and dip below it
+         * now and then; our tasks had 15-30 KB free. Warn only below 128. */
+        if ((streq(task_name, "RTCMgr") || streq(task_name, "DOSDriver")) && free > 128)
+            return;
+        #endif
+
         #if defined(CONFIG_M6II)
         if (streq(task_name, "HeartBeat0") && free > 192)
             return; // uses 264 of 512, 248 free
