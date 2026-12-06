@@ -4948,18 +4948,15 @@ void menu_benchmark()
     NotifyBox(20000, "Elapsed time: %d ms", t1 - t0);
 }
 
-static int menu_ensure_canon_dialog()
+/* Nick's fork v17: the keep-alive pokes used to live only in
+ * menu_ensure_canon_dialog(), which runs only when a redraw message arrives.
+ * On a static menu page nothing asks for redraws, so after the last key no
+ * poke was sent and Canon dropped the LV dialog exactly 6.0 s later
+ * (probe16 MENUEVT: "S 0 0 1" at +6.04 s with no 'A'/'P' in between).
+ * Now menu_redraw_task also calls this on its 500 ms queue timeout. */
+static void menu_keep_canon_dialog_alive(void)
 {
 #ifndef CONFIG_VXWORKS
-    if (CURRENT_GUI_MODE != GUIMODE_ML_MENU && CURRENT_GUI_MODE != GUIMODE_PLAY)
-    {
-        if (redraw_flood_stop)
-        {
-            // Canon dialog changed?
-            return 0;
-        }
-    }
-
 #ifdef CONFIG_M50
     {
         /* Nick's fork v11: Canon leaves the LV dialog ~6 s after the last
@@ -4985,6 +4982,22 @@ static int menu_ensure_canon_dialog()
         SetGUIRequestMode(GUIMODE_ML_MENU);
     }
 #endif
+#endif
+}
+
+static int menu_ensure_canon_dialog()
+{
+#ifndef CONFIG_VXWORKS
+    if (CURRENT_GUI_MODE != GUIMODE_ML_MENU && CURRENT_GUI_MODE != GUIMODE_PLAY)
+    {
+        if (redraw_flood_stop)
+        {
+            // Canon dialog changed?
+            return 0;
+        }
+    }
+
+    menu_keep_canon_dialog_alive();
 
 #endif
     return 1;
@@ -5007,6 +5020,10 @@ menu_redraw_task()
             //SJE FIXME - we see 0x9 errors.
             // There looks to be only one path where msg_queue_receive() returns 9,
             // might be useful to understand the cause
+            /* v17: keep Canon's dialog alive even when nothing redraws
+             * (static submenu pages: probe16 'R 0 0 18' = no redraws) */
+            if (gui_menu_shown())
+                menu_keep_canon_dialog_alive();
             continue;
         }
         else {

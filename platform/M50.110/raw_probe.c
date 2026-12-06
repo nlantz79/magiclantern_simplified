@@ -936,6 +936,12 @@ static int rp_write_chunked(FILE *f, void *buf, int size)
 }
 
 static uint32_t rp_stack_free_self(void);
+#define RP_ZC_HDR 512
+#define RP_RD_MAXBUF 6
+static uint32_t rp_rd_buf[RP_RD_MAXBUF];    /* (defined with the redirect code below) */
+static int rp_rd_n;
+static int rp_rec_zc_run;               /* v17: zero-copy active in this run */
+static uint32_t rp_zc_off;              /* byte offset of the first written row */
 static void rp_rec_writer(void *unused)
 {
     while (1)
@@ -949,7 +955,21 @@ static void rp_rec_writer(void *unused)
         int i = rp_rec_tail % rp_rec_nslots;
         mlv_vidf_hdr_t *v = rp_rec_slot[i];
         int t0 = get_ms_clock();
-        int n = rp_write_chunked(rp_rec_file, v, v->blockSize);
+        int n;
+        if (rp_rec_zc_run)
+        {
+            /* v17 zero-copy: 512 B header block, then the rows straight from
+             * the redirect buffer Canon has finished with */
+            n = rp_write_chunked(rp_rec_file, v, RP_ZC_HDR);
+            if (n == RP_ZC_HDR)
+            {
+                void *d = (void *)(rp_rd_buf[rp_rec_tail % rp_rd_n] + rp_zc_off);
+                int m = rp_write_chunked(rp_rec_file, d, v->blockSize - RP_ZC_HDR);
+                n = m < 0 ? n : n + m;
+            }
+        }
+        else
+            n = rp_write_chunked(rp_rec_file, v, v->blockSize);
         rp_rec_write_ms += get_ms_clock() - t0;
         if (n != (int)v->blockSize)
         {
@@ -988,12 +1008,23 @@ CONFIG_INT("m50.raw.pace", rv_pace, 4);          /* 0..3: every 1..4th frame, 4:
 CONFIG_INT("m50.raw.setkey", rv_setkey, 1);      /* SET in LiveView starts/stops */
 CONFIG_INT("m50.raw.ovf", rv_ovf_stop, 0);
 CONFIG_INT("m50.raw.num", rp_clip_num, 0);
+CONFIG_INT("m50.raw.redirect", rp_redirect, 0);
+/* v17: zero-copy full width. With redirect on, Canon's full 14-bit frames
+ * land in our buffers; full-width rows are contiguous there, so the writer
+ * can send rows y0..y1 straight to the card: no CPU copy/pack at all.
+ * Width is Canon's 2096 (88 left columns are optical black, marked in RAWI
+ * active_area), 14-bit; height comes from the Resolution preset. */
+CONFIG_INT("m50.raw.zc", rv_zc, 0);
+static int rp_rec_zc;                   /* engine copy of rv_zc for this run */
+#define RP_ZC_HDR 512                   /* VIDF header block, data starts at +512 */
 
 static int rp_frame_bytes(int res, int bits_idx)
 {
     struct rp_geom g = { .w = 2096, .h = 1164, .x1 = 88, .y1 = 34 };
     int cw, ch;
     rp_res_dims(&g, res, &cw, &ch);
+    if (rv_zc && rp_redirect)
+        return RP_ZC_HDR + ((g.w * 14 / 8 * ch + RP_ALIGN - 1) & ~(RP_ALIGN - 1));
     int bits = res == 0 ? 14 : rp_bits_tab[bits_idx];
     if (bits != 14) cw &= ~7;
     return (32 + cw * bits / 8 * ch + RP_ALIGN - 1) & ~(RP_ALIGN - 1);
@@ -1034,7 +1065,9 @@ static void rv_record(void)
     rp_rec_frames = 5;          /* until stopped */
     rp_rec_to_card = 1; rp_rec_cached = 1; rp_rec_budget = 0; rp_rec_ovf_stop = rv_ovf_stop;
     rp_rec_is_clip = 1;
+    rp_rec_zc = rv_zc && rp_redirect;
     rp_rec_test();
+    rp_rec_zc = 0;
     rp_rec_is_clip = 0;
     snprintf(rp_rec_path, sizeof(rp_rec_path), RP_REC_TESTFILE);
     rp_rec_res = s_res; rp_rec_bits = s_bits; rp_rec_div = s_div; rp_rec_frames = s_frames;
@@ -1056,6 +1089,7 @@ static int rv_try_start_from_key(int p)
 static MENU_UPDATE_FUNC(rv_est_update)
 {
     int div = rv_pace >= 4 ? rv_auto_div() : rv_pace;
+    if (rv_zc && rp_redirect) div = 0;          /* zero-copy always runs at full rate */
     int fb = rp_frame_bytes(rv_res, rv_bits);
     int lv100 = rp_lv_fps1000 / 10 / (div + 1);
     int card100 = (int)((int64_t)rp_rec_kbs * 1024 * 100 / fb);
@@ -1077,15 +1111,17 @@ static MENU_UPDATE_FUNC(rv_est_update)
  * 300 ms; otherwise restore and try the next. Then flip between two of our
  * full-size buffers: once Canon has moved to buffer X, buffer Y holds a
  * complete frame nobody writes -> copy from Y without tearing. */
-CONFIG_INT("m50.raw.redirect", rp_redirect, 0);
 extern uint32_t _bss_end[];
 #define RP_RD_MAXC 24
 static uint32_t rp_rd_cand[RP_RD_MAXC];
 static int rp_rd_ncand;
 static uint32_t rp_rd_addr, rp_rd_orig;     /* confirmed pointer location + Canon's value */
 #define RP_RD_NBUF 3                        /* v15: triple buffer (probe14: 2 buffers lost every other frame) */
-static void *rp_rd_mem[RP_RD_NBUF];         /* fio_malloc'ed (to free) */
-static uint32_t rp_rd_buf[RP_RD_NBUF];               /* 64-byte aligned, uncacheable alias */
+#define RP_ZC_NBUF 5                        /* v17 zero-copy: 5 full frames (~21 MB, same total as before) */
+#define RP_RD_MAXBUF 6
+static int rp_rd_n = RP_RD_NBUF;            /* buffers in use this run */
+static void *rp_rd_mem[RP_RD_MAXBUF];       /* fio_malloc'ed (to free) */
+static uint32_t rp_rd_buf[RP_RD_MAXBUF];             /* 64-byte aligned, uncacheable alias */
 static int rp_rd_active;
 
 /* read-only scan of low RAM for words holding Canon's raw buffer address */
@@ -1129,7 +1165,7 @@ static int rp_rd_wait_dest(uint32_t want, int ms)
 
 static void rp_rd_free(void)
 {
-    for (int i = 0; i < RP_RD_NBUF; i++) { if (rp_rd_mem[i]) fio_free(rp_rd_mem[i]); rp_rd_mem[i] = 0; rp_rd_buf[i] = 0; }
+    for (int i = 0; i < RP_RD_MAXBUF; i++) { if (rp_rd_mem[i]) fio_free(rp_rd_mem[i]); rp_rd_mem[i] = 0; rp_rd_buf[i] = 0; }
 }
 
 static uint32_t rp_rd_val(int i)
@@ -1143,7 +1179,7 @@ static int rp_rd_start(FILE *f, struct rp_geom *g)
 {
     rp_rd_active = 0; rp_rd_addr = 0;
     uint32_t bytes = g->pitch * g->h + 4096;
-    for (int i = 0; i < RP_RD_NBUF; i++)
+    for (int i = 0; i < rp_rd_n; i++)
     {
         rp_rd_mem[i] = fio_malloc(bytes + 64);
         if (!rp_rd_mem[i]) { rp_trail("redirect: alloc %d failed", i); rp_rd_free(); return 0; }
@@ -1151,9 +1187,9 @@ static int rp_rd_start(FILE *f, struct rp_geom *g)
     }
     /* drop any stale dirty cache lines once, before Canon's DMA writes here;
      * afterwards we only read these buffers, so per-frame clean+inv is safe */
-    for (int i = 0; i < RP_RD_NBUF; i++) rp_dcache_clean_inv((uint32_t)CACHEABLE(rp_rd_buf[i]), bytes);
-    rp_trail("redirect: bufs %08X %08X %08X (%d B each)", rp_rd_buf[0], rp_rd_buf[1], rp_rd_buf[2], bytes);
-    if (f) my_fprintf(f, "redirect: our buffers %08X %08X %08X, %d B each\n", rp_rd_buf[0], rp_rd_buf[1], rp_rd_buf[2], bytes);
+    for (int i = 0; i < rp_rd_n; i++) rp_dcache_clean_inv((uint32_t)CACHEABLE(rp_rd_buf[i]), bytes);
+    rp_trail("redirect: %d bufs %08X %08X %08X .. %08X (%d B each)", rp_rd_n, rp_rd_buf[0], rp_rd_buf[1], rp_rd_buf[2], rp_rd_buf[rp_rd_n - 1], bytes);
+    if (f) my_fprintf(f, "redirect: %d buffers %08X %08X %08X .. %08X, %d B each\n", rp_rd_n, rp_rd_buf[0], rp_rd_buf[1], rp_rd_buf[2], rp_rd_buf[rp_rd_n - 1], bytes);
     if (!rp_rd_scan(f, g->buf)) { rp_rd_free(); return 0; }
 
     /* v15: probe14 confirmed 0xD1C8 (Canon followed in ~33 ms); 0xA3708,
@@ -1213,8 +1249,14 @@ static void rp_rd_stop(FILE *f)
     if (f) my_fprintf(f, "redirect: restored, Canon dest %08X %s\n", RP_CS(0x58),
                       ok ? "(back on its own buffer)" : "(NOT back - buffers kept, not freed)");
     rp_rd_active = 0;
+    if (ok && rp_rec_zc_run && !rp_rec_wr_done)
+    {
+        /* v17: writer still reading these buffers: leak them */
+        rp_trail("redirect: zero-copy writer not done, buffers kept");
+        ok = 0;
+    }
     if (ok) rp_rd_free();
-    else { rp_rd_mem[0] = rp_rd_mem[1] = 0; }   /* leak rather than free memory DMA may still hit */
+    else { for (int i = 0; i < RP_RD_MAXBUF; i++) rp_rd_mem[i] = 0; }   /* leak rather than free memory DMA may still hit (v17: all of them, v15 missed [2]) */
 }
 
 /* v15: probe14 showed a tskmon "stack warning" (free < 256 B in some task,
@@ -1307,6 +1349,18 @@ static void rp_rec_test(void)
     if (bits != 14) cw &= ~7;
     int cpitch = cw * bits / 8;
     int skip = rp_rec_div + 1;
+    /* v17 zero-copy: whole rows of Canon's buffer, 14-bit, first row a
+     * multiple of 8 (8 x 3668 B = 32 B aligned for the card DMA) */
+    int zc = rp_rec_zc && rp_redirect && rp_rec_to_card && g.pitch == g.w * 14 / 8;
+    rp_rec_zc_run = 0;
+    if (rp_rec_zc && !zc) rp_trail("zero-copy requested but not possible (redirect %d, card %d, pitch %d)", rp_redirect, rp_rec_to_card, g.pitch);
+    if (zc)
+    {
+        cx = 0; cw = g.w; bits = 14; cpitch = g.pitch;
+        cy &= ~7;
+        if (cy + ch > g.h) ch = g.h - cy;
+        skip = 1;                               /* pacing would break the in-order buffer use */
+    }
 
     /* measure the real LV frame rate (v9 MLV: 23.98 fps in movie mode;
      * D128 guesses of 20/25 were wrong) */
@@ -1330,11 +1384,14 @@ static void rp_rec_test(void)
      * aligned; v8 wrote 1612832 B blocks after a 232 B header -> every write
      * straddled sectors and the card ran at 4.9 MB/s instead of 13.5 MB/s */
     rp_rec_slot_bytes = (sizeof(mlv_vidf_hdr_t) + fbytes + RP_ALIGN - 1) & ~(RP_ALIGN - 1);
+    int zc_dlen = (fbytes + RP_ALIGN - 1) & ~(RP_ALIGN - 1);
+    if (zc) rp_rec_slot_bytes = RP_ZC_HDR;      /* slots only hold the VIDF header */
     /* v14: with redirect on, 2 full frames (~8.5 MB) are added; shrink the
      * ring by 4 MB so the total stays near 21 MB (16 MB proven, 87 MB crashed) */
     /* v15: 3 full frames (~12.8 MB) with redirect -> ring 8 MB, total ~21 MB */
     int budget = RP_REC_BUDGET - (rp_redirect ? 8 * 1024 * 1024 : 0);
     int want = COERCE(budget / rp_rec_slot_bytes, 2, RP_REC_SLOTS);
+    if (zc) want = RP_ZC_NBUF;                  /* one header slot per redirect buffer */
     rp_trail("crop %dx%d at %d,%d, %d bit, skip %d, %d B/frame, budget %d MB, alloc %d x %d B",
              cw, ch, cx, cy, bits, skip, fbytes, rp_rec_budget_tab[rp_rec_budget], want, rp_rec_slot_bytes);
     for (nslots = 0; nslots < want; nslots++)
@@ -1342,13 +1399,17 @@ static void rp_rec_test(void)
         rp_rec_slot[nslots] = fio_malloc(rp_rec_slot_bytes);
         rp_trail("slot %d -> %08X", nslots, rp_rec_slot[nslots]);
         if (!rp_rec_slot[nslots]) break;
+        if (zc) memset(rp_rec_slot[nslots], 0, RP_ZC_HDR);
+        else
         memset(rp_rec_slot[nslots] + sizeof(mlv_vidf_hdr_t) + fbytes, 0,
                rp_rec_slot_bytes - sizeof(mlv_vidf_hdr_t) - fbytes);
     }
     rp_rec_nslots = nslots;
-    my_fprintf(f, "rec: crop %dx%d at (%d,%d) of %dx%d, %d bit, keep 1/%d, %d B/frame, %d slots, %d frames, %s copy, est %d.%02d fps\n",
-               cw, ch, cx, cy, g.w, g.h, bits, skip, fbytes, nslots, nframes, rp_rec_cached ? "cached" : "uncached",
-               rp_est_fps100(rp_rec_slot_bytes) / 100, rp_est_fps100(rp_rec_slot_bytes) % 100);
+    int est_bytes = zc ? RP_ZC_HDR + zc_dlen : rp_rec_slot_bytes;
+    my_fprintf(f, "rec: crop %dx%d at (%d,%d) of %dx%d, %d bit, keep 1/%d, %d B/frame, %d slots, %d frames, %s, est %d.%02d fps\n",
+               cw, ch, cx, cy, g.w, g.h, bits, skip, fbytes, nslots, nframes,
+               zc ? "ZERO-COPY (rows written from redirect buffers)" : rp_rec_cached ? "cached copy" : "uncached copy",
+               rp_est_fps100(est_bytes) / 100, rp_est_fps100(est_bytes) % 100);
     if (nslots < 2)
     {
         NotifyBox(5000, "REC test: not enough memory (%d slots)", nslots);
@@ -1410,7 +1471,12 @@ static void rp_rec_test(void)
         ri->raw_info.cfa_pattern = 0x02010100;
         ri->raw_info.exposure_bias[0] = 0;
         ri->raw_info.exposure_bias[1] = 1;
-        if (rp_rec_res == 0)
+        if (zc)
+        {
+            ri->raw_info.active_area.y1 = cy < g.y1 ? g.y1 - cy : 0;
+            ri->raw_info.active_area.x1 = g.x1;     /* 88 OB columns on the left */
+        }
+        else if (rp_rec_res == 0)
         {
             ri->raw_info.active_area.y1 = g.y1;
             ri->raw_info.active_area.x1 = g.x1;
@@ -1462,7 +1528,7 @@ static void rp_rec_test(void)
         rp_trail("start writer task");
         task_create("rp_rec_wr", 0x19, 0x4000, rp_rec_writer, 0);   /* v15: 8 -> 16 KB (FIO on exFAT) */
     }
-    int est = rp_est_fps100(rp_rec_slot_bytes);
+    int est = rp_est_fps100(est_bytes);
     /* stop before the card is full (free space read once, 64 MB margin) */
     uint32_t free_kb = 0xFFFFFFFF;
     if (rp_rec_file)
@@ -1471,7 +1537,10 @@ static void rp_rec_test(void)
         if (f32 > 0) free_kb = (uint32_t)f32 * 32;
     }
     int rd_w = 0;       /* buffer Canon writes into while redirected */
-    if (rp_redirect)
+    int zc_fail = 0;
+    rp_rd_n = zc ? RP_ZC_NBUF : RP_RD_NBUF;
+    if (zc && nslots != RP_ZC_NBUF) { zc_fail = 1; rp_trail("zero-copy: only %d header slots", nslots); }
+    if (rp_redirect && !zc_fail)
     {
         if (rp_rd_start(f, &g))
         {
@@ -1483,7 +1552,15 @@ static void rp_rec_test(void)
             rp_trail("redirect: NOT confirmed, using the normal copy path");
             if (f) my_fprintf(f, "redirect: NOT confirmed - normal copy path\n");
             NotifyBox(2000, "Redirect not confirmed - normal copy");
+            if (zc) zc_fail = 1;                /* header-only slots: cannot fall back */
         }
+    }
+    if (zc && !zc_fail)
+    {
+        rp_zc_off = cy * g.pitch;
+        rp_rec_zc_run = 1;
+        if (f) my_fprintf(f, "zero-copy: rows %d..%d, %d B data + %d B header per frame, %d buffers\n",
+                          cy, cy + ch - 1, zc_dlen, RP_ZC_HDR, rp_rd_n);
     }
     rp_trail("capture loop: %s, %d bit, keep 1/%d, %d slots, ovf %s, est %d.%02d fps, card free %d MB",
              until_half ? "until half-press/SET/M.Fn" : "fixed count", bits, skip, nslots,
@@ -1504,7 +1581,81 @@ static void rp_rec_test(void)
     uint32_t last = rp_ctr(), first_ctr = 0, last_k = 0;
     int t_start = get_ms_clock();
     uint64_t us0 = get_us_clock();
-    while (captured < nframes)
+    if (zc_fail) { stop_why = "zero-copy: redirect not confirmed"; NotifyBox(4000, "Zero-copy needs redirect - not confirmed"); }
+    /* v17 zero-copy loop. Canon writes buffer zc_cur, the pointer holds
+     * zc_ptr. When Canon's dest reaches zc_ptr, zc_cur holds a complete frame:
+     * queue it for the writer (buffer index = frame index % N, strictly in
+     * order). The next buffer may only be handed to Canon once the writer has
+     * finished with it; until then the pointer stays on the current buffer
+     * and Canon overwrites it (frames dropped, counted from the counter). */
+    int zc_cur = 0, zc_ptr = 1, zc_stalled = 0;
+    while (zc && !zc_fail && captured < nframes)
+    {
+        if (rp_rec_stop_req || get_halfshutter_pressed() || rp_rec_wr_err || !lv || !rp_rd_active) break;
+        if (file_bytes / 1024 + 65536 > free_kb) { stop_why = "card full"; break; }
+        if (get_ms_clock() - t_start > 600000) break;
+        if (file_bytes > 4000u * 1024 * 1024 - 2 * (uint32_t)(RP_ZC_HDR + zc_dlen)) break;
+        if (zc_ptr == zc_cur)
+        {
+            /* stalled: wait for the writer to free the next buffer */
+            if ((int)(rp_rec_head - rp_rec_tail) + 2 > rp_rd_n) { msleep(2); continue; }
+            zc_ptr = (zc_cur + 1) % rp_rd_n;
+            MEM(rp_rd_addr) = rp_rd_val(zc_ptr);
+        }
+        if (!rp_rd_wait_dest(rp_rd_val(zc_ptr), 250)) { stop_why = "redirect lost"; break; }
+        uint32_t c = rp_ctr();
+        if (first_ctr && c == last) c = last + 1;
+        uint64_t u_seen = get_us_clock();
+        last = c;
+        if (!captured && !first_ctr) first_ctr = c;
+        uint32_t k = c - first_ctr;
+        if (captured) missed += (int)(k - last_k) - 1;
+        last_k = k;
+        /* frame in zc_cur is complete */
+        int i = rp_rec_head % rp_rec_nslots;     /* == zc_cur (nslots == N, in order) */
+        mlv_vidf_hdr_t *v = rp_rec_slot[i];
+        memset(v, 0, sizeof(*v));
+        memcpy(v->blockType, "VIDF", 4);
+        v->blockSize = RP_ZC_HDR + zc_dlen;
+        v->timestamp = u_seen - us0;
+        v->frameNumber = k;
+        v->cropPosX = 0;
+        v->cropPosY = cy;
+        v->panPosX = 0;
+        v->panPosY = cy;
+        v->frameSpace = RP_ZC_HDR - sizeof(*v);
+        if (captured < RP_FT_MAX)
+        {
+            rp_ft[captured].ctr = c;
+            rp_ft[captured].t_us = (uint32_t)(u_seen - us0);
+            rp_ft[captured].copy_us = 0;
+            rp_ft[captured].ctr_after = rp_ctr();
+        }
+        file_bytes += RP_ZC_HDR + zc_dlen;
+        rp_rec_head++;
+        captured++;
+        zc_cur = zc_ptr;
+        if ((int)(rp_rec_head - rp_rec_tail) + 2 <= rp_rd_n)
+        {
+            zc_ptr = (zc_cur + 1) % rp_rd_n;
+            MEM(rp_rd_addr) = rp_rd_val(zc_ptr);
+            zc_stalled = 0;
+        }
+        else
+        {
+            zc_ptr = zc_cur;                    /* Canon keeps rewriting zc_cur */
+            if (!zc_stalled) ring_full++;
+            zc_stalled = 1;
+            if (rp_rec_ovf_stop) { ovf_stop = 1; break; }
+        }
+        if (get_ms_clock() - last_note > 1000)
+        {
+            last_note = get_ms_clock();
+            NotifyBox(1500, "REC %d fr %ds drop %d - half-press/SET stops", captured, (last_note - t_start) / 1000,
+                      missed);
+        }
+    }
+    while (!zc && captured < nframes)
     {
         if (rp_rec_stop_req || get_halfshutter_pressed() || rp_rec_wr_err || !lv) break;
         if (rp_rec_file && file_bytes / 1024 + 65536 > free_kb) { stop_why = "card full"; break; }
@@ -1519,11 +1670,11 @@ static void rp_rec_test(void)
         uint32_t rd_done_buf = 0;
         if (rp_rd_active)
         {
-            int nx = (rd_w + 1) % RP_RD_NBUF;
+            int nx = (rd_w + 1) % rp_rd_n;
             if (!rp_rd_wait_dest(rp_rd_val(nx), 250)) { stop_why = "redirect lost"; break; }
             int done = rd_w;
             rd_w = nx;
-            MEM(rp_rd_addr) = rp_rd_val((rd_w + 1) % RP_RD_NBUF);
+            MEM(rp_rd_addr) = rp_rd_val((rd_w + 1) % rp_rd_n);
             rd_done_buf = rp_rd_buf[done];
             c = rp_ctr();
             if (first_ctr && c == last) c = last + 1;   /* counter lag: keep numbers increasing */
@@ -1698,6 +1849,7 @@ static void rp_rec_test(void)
 out:
     rp_trail("cleanup");
     rp_rd_stop(f);      /* v14: Canon back on its own buffer before anything is freed */
+    rp_rec_zc_run = 0;
     rp_rec_stop = 1;
     if (rp_rec_file)
     {
@@ -1867,6 +2019,14 @@ static struct menu_entry rv_menu[] = {
                 .max    = 1,
                 .help   = "Experimental: Canon writes frames into ML buffers -> no tearing.",
                 .help2  = "Checked at REC start; falls back to normal copy if unconfirmed.",
+            },
+            {
+                .name   = "Zero-copy full width (exp.)",
+                .priv   = &rv_zc,
+                .max    = 1,
+                .update = rv_est_update,
+                .help   = "Needs redirect ON. 2096 wide (88 black cols), 14-bit, no CPU copy.",
+                .help2  = "Height from Resolution. Frame rate setting ignored (full rate).",
             },
             {
                 .name   = "SET starts recording",
