@@ -213,6 +213,7 @@ static int redraw_flood_stop = 0;
 static struct { int t; char kind; int a, b, c; } mevt[MEVT_N];
 static volatile int mevt_head = 0, mevt_tail = 0, mevt_dropped = 0;
 static volatile int menu_close_reason = 0;
+static volatile int m50_last_event_ms = 0;   /* last GUI event seen while the menu is open */
 void m50_mevt_log(char kind, int a, int b, int c);
 static void mevt_log(char kind, int a, int b, int c) { m50_mevt_log(kind, a, b, c); }
 void m50_mevt_log(char kind, int a, int b, int c)
@@ -4954,6 +4955,20 @@ static int menu_ensure_canon_dialog()
         }
     }
 
+#ifdef CONFIG_M50
+    {
+        /* Nick's fork v11: Canon leaves the LV dialog ~6 s after the last
+         * input event; fake the 0x61 "activity" event real keys send first */
+        extern int m50_menu_keepalive;
+        if (m50_menu_keepalive && lv && CURRENT_GUI_MODE == GUIMODE_ML_MENU &&
+            get_ms_clock() - m50_last_event_ms > 3000)
+        {
+            m50_last_event_ms = get_ms_clock();
+            mevt_log('A', CURRENT_GUI_MODE, gui_state, lv);
+            GUI_Control(0x61, 0, 1, 0);
+        }
+    }
+#endif
 #if defined(CONFIG_MENU_TIMEOUT_FIX)
     // refresh Canon dialog before it times out (EOSM, 6D etc)
     // apparently it's the MPU that decides to turn off the underlying Canon dialog
@@ -5208,6 +5223,9 @@ handle_ml_menu_keys(struct event * event)
 {
     if (menu_shown)
         mevt_log('K', event->param, event->arg, CURRENT_GUI_MODE);
+#ifdef CONFIG_M50
+    m50_last_event_ms = get_ms_clock();
+#endif
     if (menu_shown || arrow_keys_shortcuts_active())
         handle_ml_menu_keyrepeat(event);
 

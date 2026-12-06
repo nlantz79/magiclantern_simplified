@@ -1115,7 +1115,9 @@ static void rp_rec_test(void)
         rp_trail("start writer task");
         task_create("rp_rec_wr", 0x19, 0x2000, rp_rec_writer, 0);
     }
-    rp_trail("capture loop");
+    rp_trail("capture loop: %s, %d bit, keep 1/%d, %d slots, ovf %s, est %d fps x100",
+             until_half ? "until half-press" : "fixed count", bits, skip, nslots,
+             rp_rec_ovf_stop ? "stop" : "drop", rp_est_fps100(rp_rec_slot_bytes));
 
     if (until_half)
         NotifyBox(2000, "REC test: recording until half-shutter");
@@ -1210,8 +1212,11 @@ static void rp_rec_test(void)
         rp_rec_head++;
         if (!rp_rec_file) rp_rec_tail = rp_rec_head;   /* RAM only: nothing to write */
         captured++;
-        if (captured == 1 || (captured % (captured < 100 ? 10 : 100)) == 0)
-            rp_trail("frame %d ctr %X copy %d ms", captured, c, dt);
+        /* v11: no card I/O in this loop. v10 wrote a RECTRAIL line every 10
+         * frames: each open/append/close took 270-560 ms while the writer
+         * held the card, i.e. 6-13 LV frames lost every 10 (RECFRM.CSV),
+         * and the frames right after a stall were the torn ones. Progress
+         * now lives in rp_ft[] and goes to RECFRM.CSV after the run. */
         msleep(1);
     }
     int t_cap = get_ms_clock() - t_start;
@@ -1311,6 +1316,12 @@ out:
 /* which Canon dialog backs the ML menu in LiveView (see consts.h);
  * persisted so it can be set once even if the menu keeps closing */
 CONFIG_INT("m50.menu.dlg", m50_menu_dlg, 0);
+/* v11: MENUEVT (probe10) shows Canon drops the 0x63 dialog to mode 0 exactly
+ * ~6.0 s after the last key event in 3 of 3 sessions, despite the 2 s
+ * SetGUIRequestMode pokes. Every real key press is preceded by event 0x61,
+ * which ML passes on to Canon. Keep-alive sends a fake 0x61 every 3 s while
+ * the ML menu is open in LV (menu.c). */
+CONFIG_INT("m50.menu.keepalive", m50_menu_keepalive, 1);
 
 int m50_menu_dlg_mode(void)
 {
@@ -1338,6 +1349,13 @@ static struct menu_entry rp_menu[] = {
                 .choices = CHOICES("LV dialog 0x63", "Canon menu", "Play mode", "LV dialog 0x64", "LV dialog 0x65", "LV dialog 0x66", "LV dialog 0x68"),
                 .help   = "Canon screen kept behind the ML menu in LiveView. Saved.",
                 .help2  = "Takes effect next time the ML menu opens. 0x64-0x68: untested.",
+            },
+            {
+                .name   = "ML menu keep-alive (test)",
+                .priv   = &m50_menu_keepalive,
+                .max    = 1,
+                .help   = "Sends Canon a harmless 'key activity' event (0x61) every 3 s",
+                .help2  = "while the ML menu is open in LiveView, so Canon keeps its dialog.",
             },
             {
                 .name   = "Card write speed test",
