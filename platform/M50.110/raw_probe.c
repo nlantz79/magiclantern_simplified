@@ -44,6 +44,8 @@
 #include <chdk-dng.h>
 #include <config.h>
 #include <property.h>
+#include <tasks.h>
+#include <tskmon.h>
 
 #define RP_LOG          "ML/LOGS/RAWPRB.LOG"
 #define RP_DUMP         "ML/LOGS/RAWBUF.BIN"
@@ -933,6 +935,7 @@ static int rp_write_chunked(FILE *f, void *buf, int size)
     return size;
 }
 
+static uint32_t rp_stack_free_self(void);
 static void rp_rec_writer(void *unused)
 {
     while (1)
@@ -958,6 +961,7 @@ static void rp_rec_writer(void *unused)
         rp_rec_written_bytes += n;
         rp_rec_tail++;
     }
+    rp_trail("writer stack: free %d of %d", rp_stack_free_self(), current_task->stackSize);
     rp_rec_wr_done = 1;
 }
 
@@ -1045,7 +1049,7 @@ static int rv_try_start_from_key(int p)
     if (!rv_enabled || !rv_setkey || p != BGMT_PRESS_SET) return 1;
     if (!lv || gui_menu_shown()) return 1;
     if (rp_busy || rp_rec_active) return 0;     /* starting up / finishing: don't let Canon have it */
-    task_create("rv_rec", 0x1a, 0x4000, rv_record_task, 0);
+    task_create("rv_rec", 0x1a, 0x8000, rv_record_task, 0);     /* v15: 16 -> 32 KB, same as run_test */
     return 0;
 }
 
@@ -1079,8 +1083,9 @@ extern uint32_t _bss_end[];
 static uint32_t rp_rd_cand[RP_RD_MAXC];
 static int rp_rd_ncand;
 static uint32_t rp_rd_addr, rp_rd_orig;     /* confirmed pointer location + Canon's value */
-static void *rp_rd_mem[2];                  /* fio_malloc'ed (to free) */
-static uint32_t rp_rd_buf[2];               /* 64-byte aligned, uncacheable alias */
+#define RP_RD_NBUF 3                        /* v15: triple buffer (probe14: 2 buffers lost every other frame) */
+static void *rp_rd_mem[RP_RD_NBUF];         /* fio_malloc'ed (to free) */
+static uint32_t rp_rd_buf[RP_RD_NBUF];               /* 64-byte aligned, uncacheable alias */
 static int rp_rd_active;
 
 /* read-only scan of low RAM for words holding Canon's raw buffer address */
@@ -1117,14 +1122,14 @@ static int rp_rd_wait_dest(uint32_t want, int ms)
     while (get_ms_clock() - t0 < ms)
     {
         if (RP_CS(0x58) == want) return 1;
-        msleep(2);
+        msleep(1);
     }
     return RP_CS(0x58) == want;
 }
 
 static void rp_rd_free(void)
 {
-    for (int i = 0; i < 2; i++) { if (rp_rd_mem[i]) fio_free(rp_rd_mem[i]); rp_rd_mem[i] = 0; rp_rd_buf[i] = 0; }
+    for (int i = 0; i < RP_RD_NBUF; i++) { if (rp_rd_mem[i]) fio_free(rp_rd_mem[i]); rp_rd_mem[i] = 0; rp_rd_buf[i] = 0; }
 }
 
 static uint32_t rp_rd_val(int i)
@@ -1138,7 +1143,7 @@ static int rp_rd_start(FILE *f, struct rp_geom *g)
 {
     rp_rd_active = 0; rp_rd_addr = 0;
     uint32_t bytes = g->pitch * g->h + 4096;
-    for (int i = 0; i < 2; i++)
+    for (int i = 0; i < RP_RD_NBUF; i++)
     {
         rp_rd_mem[i] = fio_malloc(bytes + 64);
         if (!rp_rd_mem[i]) { rp_trail("redirect: alloc %d failed", i); rp_rd_free(); return 0; }
@@ -1146,13 +1151,16 @@ static int rp_rd_start(FILE *f, struct rp_geom *g)
     }
     /* drop any stale dirty cache lines once, before Canon's DMA writes here;
      * afterwards we only read these buffers, so per-frame clean+inv is safe */
-    for (int i = 0; i < 2; i++) rp_dcache_clean_inv((uint32_t)CACHEABLE(rp_rd_buf[i]), bytes);
-    rp_trail("redirect: bufs %08X %08X (%d B each)", rp_rd_buf[0], rp_rd_buf[1], bytes);
-    if (f) my_fprintf(f, "redirect: our buffers %08X %08X, %d B each\n", rp_rd_buf[0], rp_rd_buf[1], bytes);
+    for (int i = 0; i < RP_RD_NBUF; i++) rp_dcache_clean_inv((uint32_t)CACHEABLE(rp_rd_buf[i]), bytes);
+    rp_trail("redirect: bufs %08X %08X %08X (%d B each)", rp_rd_buf[0], rp_rd_buf[1], rp_rd_buf[2], bytes);
+    if (f) my_fprintf(f, "redirect: our buffers %08X %08X %08X, %d B each\n", rp_rd_buf[0], rp_rd_buf[1], rp_rd_buf[2], bytes);
     if (!rp_rd_scan(f, g->buf)) { rp_rd_free(); return 0; }
 
-    /* priority: ROM-derived candidates, other hits, 0xD1C8 last; never S+0x58 */
+    /* v15: probe14 confirmed 0xD1C8 (Canon followed in ~33 ms); 0xA3708,
+     * 0x127A4, 0xA365C, 0x209B60, 0x2CDB00 had no effect. Try 0xD1C8 first,
+     * the rest only if it fails. Never S+0x58. */
     uint32_t order[RP_RD_MAXC]; int n = 0;
+    for (int j = 0; j < rp_rd_ncand; j++) if (rp_rd_cand[j] == RP_RAW_PTR_ADDR) order[n++] = RP_RAW_PTR_ADDR;
     static const uint32_t pri[] = { 0xA3708, 0xA38DC };
     for (int k = 0; k < 2; k++)
         for (int j = 0; j < rp_rd_ncand; j++) if (rp_rd_cand[j] == pri[k]) order[n++] = pri[k];
@@ -1162,7 +1170,6 @@ static int rp_rd_start(FILE *f, struct rp_geom *g)
         if (a == 0xA3708 || a == 0xA38DC || a == 0x127A0 || a == RP_RAW_PTR_ADDR) continue;
         order[n++] = a;
     }
-    for (int j = 0; j < rp_rd_ncand; j++) if (rp_rd_cand[j] == RP_RAW_PTR_ADDR) order[n++] = RP_RAW_PTR_ADDR;
     if (n > 6) n = 6;   /* bounded number of write trials */
 
     for (int k = 0; k < n; k++)
@@ -1208,6 +1215,29 @@ static void rp_rd_stop(FILE *f)
     rp_rd_active = 0;
     if (ok) rp_rd_free();
     else { rp_rd_mem[0] = rp_rd_mem[1] = 0; }   /* leak rather than free memory DMA may still hit */
+}
+
+/* v15: probe14 showed a tskmon "stack warning" (free < 256 B in some task,
+ * name not captured). Log every task tskmon has measured with < 1 KB free,
+ * plus our own task's peak use (DryOS fills stacks with 0x19980218). */
+static uint32_t rp_stack_free_self(void)
+{
+    uint32_t *p = (uint32_t *)current_task->stackStartAddr, n = 0;
+    while (n < current_task->stackSize && p[n / 4] == 0x19980218) n += 4;
+    return n;
+}
+
+static void rp_log_stacks(const char *when)
+{
+    rp_trail("stacks %s: this task %s free %d of %d", when, current_task->name,
+             rp_stack_free_self(), current_task->stackSize);
+    for (int id = 0; id < TSKMON_MAX_TASKS; id++)
+    {
+        uint32_t used = 0, fr = 0;
+        tskmon_stack_get_max(id, &used, &fr);
+        if (used && fr < 1024)
+            rp_trail("stacks %s: [%d] %s free %d used %d", when, id, get_task_name_from_id(id), fr, used);
+    }
 }
 
 /* menu action: read-only scan, writes nothing to Canon RAM */
@@ -1302,7 +1332,8 @@ static void rp_rec_test(void)
     rp_rec_slot_bytes = (sizeof(mlv_vidf_hdr_t) + fbytes + RP_ALIGN - 1) & ~(RP_ALIGN - 1);
     /* v14: with redirect on, 2 full frames (~8.5 MB) are added; shrink the
      * ring by 4 MB so the total stays near 21 MB (16 MB proven, 87 MB crashed) */
-    int budget = RP_REC_BUDGET - (rp_redirect ? 4 * 1024 * 1024 : 0);
+    /* v15: 3 full frames (~12.8 MB) with redirect -> ring 8 MB, total ~21 MB */
+    int budget = RP_REC_BUDGET - (rp_redirect ? 8 * 1024 * 1024 : 0);
     int want = COERCE(budget / rp_rec_slot_bytes, 2, RP_REC_SLOTS);
     rp_trail("crop %dx%d at %d,%d, %d bit, skip %d, %d B/frame, budget %d MB, alloc %d x %d B",
              cw, ch, cx, cy, bits, skip, fbytes, rp_rec_budget_tab[rp_rec_budget], want, rp_rec_slot_bytes);
@@ -1429,7 +1460,7 @@ static void rp_rec_test(void)
     {
         rp_rec_wr_done = 0;
         rp_trail("start writer task");
-        task_create("rp_rec_wr", 0x19, 0x2000, rp_rec_writer, 0);
+        task_create("rp_rec_wr", 0x19, 0x4000, rp_rec_writer, 0);   /* v15: 8 -> 16 KB (FIO on exFAT) */
     }
     int est = rp_est_fps100(rp_rec_slot_bytes);
     /* stop before the card is full (free space read once, 64 MB margin) */
@@ -1439,10 +1470,14 @@ static void rp_rec_test(void)
         int f32 = get_free_space_32k(get_shooting_card());
         if (f32 > 0) free_kb = (uint32_t)f32 * 32;
     }
-    int rd_cur = 0;     /* buffer Canon writes into while redirected */
+    int rd_w = 0;       /* buffer Canon writes into while redirected */
     if (rp_redirect)
     {
-        if (rp_rd_start(f, &g)) rd_cur = 0;
+        if (rp_rd_start(f, &g))
+        {
+            rd_w = 0;                                   /* Canon is on buffer 0 now */
+            MEM(rp_rd_addr) = rp_rd_val(1);             /* next frame -> buffer 1 */
+        }
         else
         {
             rp_trail("redirect: NOT confirmed, using the normal copy path");
@@ -1475,29 +1510,33 @@ static void rp_rec_test(void)
         if (rp_rec_file && file_bytes / 1024 + 65536 > free_kb) { stop_why = "card full"; break; }
         if (get_ms_clock() - t_start > 600000) break;   /* 10 min safety */
         if (rp_rec_file && file_bytes > 4000u * 1024 * 1024 - 2 * rp_rec_slot_bytes) break;  /* FAT32 4 GB */
-        /* v14 free-run (redirect + every frame): no tick polling. Flip
-         * Canon to the other buffer; the flip lands at the next frame start,
-         * which is exactly when the old buffer is complete. */
-        int rd_switched = 0;
-        if (rp_rd_active && skip == 1)
+        /* v15 redirect, triple buffer: Canon writes rd_w, the pointer is
+         * already set to rd_w+1. When Canon's dest moves to rd_w+1 (a frame
+         * start), rd_w holds a complete frame. Point the next frame at the
+         * third buffer and copy rd_w at leisure: Canon only gets it back
+         * after the next pass, i.e. after this copy has finished. */
+        uint32_t c;
+        uint32_t rd_done_buf = 0;
+        if (rp_rd_active)
         {
-            if (rp_rec_file && rp_rec_head - rp_rec_tail >= nslots)
+            int nx = (rd_w + 1) % RP_RD_NBUF;
+            if (!rp_rd_wait_dest(rp_rd_val(nx), 250)) { stop_why = "redirect lost"; break; }
+            int done = rd_w;
+            rd_w = nx;
+            MEM(rp_rd_addr) = rp_rd_val((rd_w + 1) % RP_RD_NBUF);
+            rd_done_buf = rp_rd_buf[done];
+            c = rp_ctr();
+            if (first_ctr && c == last) c = last + 1;   /* counter lag: keep numbers increasing */
+        }
+        else
+        {
+            c = rp_ctr();
+            if (c == last)
             {
-                ring_full++;
-                if (rp_rec_ovf_stop) { ovf_stop = 1; break; }
-                msleep(20);
+                msleep(1);
                 continue;
             }
-            if (!rp_rd_switch(rd_cur ^ 1)) { stop_why = "redirect lost"; break; }
-            rd_switched = 1;
         }
-        uint32_t c = rp_ctr();
-        if (c == last && !rd_switched)
-        {
-            msleep(1);
-            continue;
-        }
-        if (rd_switched && captured && c == last) c = last + 1;    /* counter lag: keep numbers increasing */
         uint64_t u_seen = get_us_clock();
         last = c;
         if (!captured && !first_ctr) first_ctr = c;
@@ -1525,21 +1564,7 @@ static void rp_rec_test(void)
         v->panPosX = cx;
         v->panPosY = cy;
         void *dst = (void *)v + sizeof(*v);
-        uint32_t fbuf = g.buf;
-        if (rd_switched)
-        {
-            fbuf = rp_rd_buf[rd_cur];
-            rd_cur ^= 1;
-        }
-        else if (rp_rd_active)
-        {
-            /* move Canon to the other buffer; once it is there, the old one
-             * holds the last complete frame and nobody writes it */
-            int nxt = rd_cur ^ 1;
-            if (!rp_rd_switch(nxt)) { stop_why = "redirect lost"; break; }
-            fbuf = rp_rd_buf[rd_cur];
-            rd_cur = nxt;
-        }
+        uint32_t fbuf = rd_done_buf ? rd_done_buf : g.buf;
         uint32_t src = fbuf + cy * g.pitch + cx * 7 / 4;
         int t0 = get_ms_clock();
         uint64_t uc0 = get_us_clock();
@@ -1701,6 +1726,7 @@ out:
     if (rp_rec_wr_done)
         for (int i = 0; i < nslots; i++) if (rp_rec_slot[i]) { fio_free(rp_rec_slot[i]); rp_rec_slot[i] = 0; }
     if (f) FIO_CloseFile(f);
+    rp_log_stacks("end");
     rp_trail("=== REC test end");
     rp_busy = 0;
 }
@@ -1768,7 +1794,7 @@ static MENU_SELECT_FUNC(rv_record_select)
 {
     if (rp_busy) return;
     gui_stop_menu();
-    task_create("rv_rec", 0x1a, 0x4000, rv_record_task, 0);
+    task_create("rv_rec", 0x1a, 0x8000, rv_record_task, 0);     /* v15: 16 -> 32 KB, same as run_test */
 }
 
 static MENU_UPDATE_FUNC(rv_record_update)
