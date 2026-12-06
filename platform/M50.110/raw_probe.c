@@ -2922,12 +2922,41 @@ static void cx_unpack16(uint32_t src, uint32_t pitch, uint32_t w, uint32_t h, ui
     }
 }
 
+/* v26: probe29 decoded the encoder output offline (LibRaw CRX decoder): it is bit-exact lossless, but the encoder reads its
+ * input as a plain little-endian, LSB-first 14-bit bitstream (row stride = pitch). Canon's LiveView buffer uses the old
+ * raw_pixblock layout (MSB-first inside 16-bit words), so the encoder saw scrambled pixels and could not compress them.
+ * Repack one frame in place (same size, same pitch) into the encoder's layout. */
+static void cx_repack_lsb14(uint32_t base, uint32_t pitch, uint32_t w, uint32_t h)
+{   /* 8 pixels = 112 bits = 14 bytes in both layouts, so each block is rewritten in its own place */
+    for (uint32_t y = 0; y < h; y++)
+    {
+        struct raw_pixblock *p = (struct raw_pixblock *)(base + y * pitch);
+        for (uint32_t x = 0; x < w; x += 8, p++)
+        {
+            uint64_t v[8];
+            v[0] = p->a;
+            v[1] = p->b_lo | (p->b_hi << 12);
+            v[2] = p->c_lo | (p->c_hi << 10);
+            v[3] = p->d_lo | (p->d_hi << 8);
+            v[4] = p->e_lo | (p->e_hi << 6);
+            v[5] = p->f_lo | (p->f_hi << 4);
+            v[6] = p->g_lo | (p->g_hi << 2);
+            v[7] = p->h;
+            uint64_t lo = v[0] | (v[1] << 14) | (v[2] << 28) | (v[3] << 42) | (v[4] << 56);          /* bits 0..63 */
+            uint64_t hi = (v[4] >> 8) | (v[5] << 6) | (v[6] << 20) | (v[7] << 34);                  /* bits 64..111 */
+            uint16_t *o = (uint16_t *)p;
+            o[0] = lo; o[1] = lo >> 16; o[2] = lo >> 32; o[3] = lo >> 48;
+            o[4] = hi; o[5] = hi >> 16; o[6] = hi >> 32;
+        }
+    }
+}
+
 static void cx_encode_one(void)
 {
     if (rp_busy) return;
     rp_busy = 1;
     uint32_t t0 = get_ms_clock();
-    cx_log("==== v25 CRX encode ONE frame, build %s, lv=%d movie=%d allow=%d", build_version, lv, is_movie_mode(), cx_allow);
+    cx_log("==== v26 CRX encode ONE frame, build %s, lv=%d movie=%d allow=%d", build_version, lv, is_movie_mode(), cx_allow);
     FILE *f = 0;
     int raw_started = 0, rd_started = 0, leak = 0, flag_touched = 0;
     uint32_t mgr = 0;
@@ -3003,7 +3032,16 @@ static void cx_encode_one(void)
     uint32_t desc[11] = { 0, w, h, 0, 0, 14, rp_rd_val(0), w, 0, 0, 0 };   /* type 0 = lossless CR3, 14-bit; line in pixels */
     uint32_t enc_ms = 0, total = 0;
     char why[64] = "";
-    int rr = cx_run(mgr, desc, "A packed", &enc_ms);
+    {   /* keep the original frame (Canon layout) for offline checking, before it is repacked */
+        FILE *o = FIO_CreateFile(CX_RAW_FILE);
+        if (o) { int wr = FIO_WriteFile(o, (void *)b0, rawbytes); cx_log("wrote raw frame (Canon layout): %d of %d", wr, rawbytes); FIO_CloseFile(o); }
+    }
+    if ((w & 7) || pitch != w * 14 / 8) { snprintf(res, sizeof(res), "row size %d not repackable", pitch); goto out; }
+    uint32_t tr0 = get_ms_clock();
+    cx_repack_lsb14(b0, pitch, w, h);
+    s1 = cx_sum(b0, pitch, h);
+    cx_log("frame repacked in place to LSB-first 14-bit in %d ms (first words %08X %08X)", (int)(get_ms_clock() - tr0), MEM(b0), MEM(b0 + 4));
+    int rr = cx_run(mgr, desc, "A lsb14", &enc_ms);
     cx_tab_dump(mgr, "after A");
     if (rr == 2) { snprintf(res, sizeof(res), "StartEncode failed"); goto out; }
     if (rr == 1)
@@ -3014,53 +3052,13 @@ static void cx_encode_one(void)
         goto out;
     }
     {
-        int cr = cx_collect(mgr, "A packed", CX_ENC_FILE, "ML/LOGS/CRXLO.BIN", "ML/LOGS/CRXHI.BIN", w, h, pitch, desc[6], frozen, enc_ms, &total, why, sizeof(why));
-        {   /* keep the exact frame that was encoded, for offline checking */
-            FILE *o = FIO_CreateFile(CX_RAW_FILE);
-            if (o) { int wr = FIO_WriteFile(o, (void *)b0, rawbytes); cx_log("wrote raw frame: %d of %d", wr, rawbytes); FIO_CloseFile(o); }
-        }
+        int cr = cx_collect(mgr, "A lsb14", CX_ENC_FILE, "ML/LOGS/CRXLO.BIN", "ML/LOGS/CRXHI.BIN", w, h, pitch, desc[6], frozen, enc_ms, &total, why, sizeof(why));
         uint32_t s4 = cx_sum(b0, pitch, h);
         cx_log("frame unchanged after encode: %s", s4 == s1 ? "yes" : "NO");
         if (cr) { snprintf(res, sizeof(res), "A: %s", why[0] ? why : "collect failed"); leak = (cr == -1); goto out; }
         uint32_t bpp100 = (uint32_t)((uint64_t)total * 800 / (w * h));
-        cx_log("A packed: compressed %d B (%d.%02d bits/px) vs raw %d B (14 bit packed = 14.00 bits/px)", total, bpp100 / 100, bpp100 % 100, rawbytes);
-        snprintf(res, sizeof(res), "A packed: %d.%02d bpp in %d ms", bpp100 / 100, bpp100 % 100, enc_ms);
-        if (total * 10 > rawbytes * 7)
-        {   /* barely compressed: the encoder probably read packed data as 16-bit words. Try once with one 16-bit word per pixel. */
-            cx_log("A did not compress (%d%% of raw): trial B feeds one 16-bit word per pixel", (int)((uint64_t)total * 100 / rawbytes));
-            void *ub = fio_malloc(w * h * 2 + 4096);
-            if (!ub) { cx_log("trial B: no memory for the 16-bit copy"); snprintf(res + strlen(res), sizeof(res) - strlen(res), "; B no memory"); }
-            else
-            {
-                uint32_t ua = ((uint32_t)UNCACHEABLE(ub) + 4095) & ~4095u;
-                cx_unpack16(b0, pitch, w, h, (uint16_t *)ua);
-                cx_log("trial B: 16-bit copy at %08X (first words %08X %08X)", ua, MEM(ua), MEM(ua + 4));
-                uint32_t descb[11] = { 0, w, h, 0, 0, 14, ua, w, 0, 0, 0 };
-                uint32_t ms_b = 0, tot_b = 0;
-                char whyb[64] = "";
-                msleep(100); MEM(mgr + CX_F_INIT) = 0;      /* encoder id 0 keeps its first configuration until this flag is cleared */
-                cx_log("trial B: encoder id 0 init flag cleared (re-init with the new input)");
-                int rb = cx_run(mgr, descb, "B 16-bit", &ms_b);
-                if (rb == 0)
-                {
-                    int cb = cx_collect(mgr, "B 16-bit", "ML/LOGS/CRXENCB.BIN", "ML/LOGS/CRXLOB.BIN", "ML/LOGS/CRXHIB.BIN", w, h, w * 2, ua, frozen, ms_b, &tot_b, whyb, sizeof(whyb));
-                    if (!cb)
-                    {
-                        uint32_t bb = (uint32_t)((uint64_t)tot_b * 800 / (w * h));
-                        cx_log("B 16-bit: compressed %d B (%d.%02d bits/px)", tot_b, bb / 100, bb % 100);
-                        snprintf(res + strlen(res), sizeof(res) - strlen(res), "; B 16-bit: %d.%02d bpp", bb / 100, bb % 100);
-                    }
-                    else snprintf(res + strlen(res), sizeof(res) - strlen(res), "; B: %s", whyb[0] ? whyb : "collect failed");
-                }
-                else
-                {
-                    leak = 1;
-                    snprintf(res + strlen(res), sizeof(res) - strlen(res), "; B %s", rb == 1 ? "TIMEOUT" : "start failed");
-                }
-                /* the 16-bit copy may still be referenced by the encoder after a timeout: never freed in that case */
-                if (rb == 0) fio_free(ub);
-            }
-        }
+        cx_log("A lsb14: compressed %d B (%d.%02d bits/px) vs raw %d B (14 bit packed = 14.00 bits/px)", total, bpp100 / 100, bpp100 % 100, rawbytes);
+        snprintf(res, sizeof(res), "lossless %d.%02d bpp (%d%% of raw) %d ms", bpp100 / 100, bpp100 % 100, (int)((uint64_t)total * 100 / rawbytes), enc_ms);
         snprintf(res + strlen(res), sizeof(res) - strlen(res), " - restart the camera");
     }
     cx_tr_dump();
