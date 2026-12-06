@@ -52,3 +52,27 @@ ALGSMGR_Initialize / Terminate.
 * Check on the PC: `python3 tools/m50/crx_probe_check.py CRXENC.BIN CRXRAW.BIN [--crxdec ./crxdec]`.
   crxdec comes from the R port (tools/eosr/lossless/crxdec.cpp, needs LibRaw 0.22.1 and a C++ compiler); the R port's
   crx2mlv.py turns whole lossless MLV clips into normal MLV for MLV App once the M50 recorder writes them.
+
+## v22: why the first camera test timed out, and the fix (from the M50 ROM; addresses only)
+
+Camera result (v21, LiveView movie mode): StartEncode returned 0, init flag 0 -> 1, no callback in 8 s,
+counters 0/0, EncBufNum (mgr+0x394/+0x398) 0/0 before and after.
+
+* algsmgr's task (E024BBA4) needs encoder output memory. When mgr+0xEC + mgr+0xF0 (buffers held) is 0 it posts a
+  request (E0571970, message 0x47, two callbacks) to Canon's shoot-resource manager (RscMgr.c) and sleeps on the
+  semaphore at mgr+0x1C.
+* The answer arrives in _algsmgrAllocateResourceCompleteCBR (E024B756): cb(mgr, table), table = 0x248 bytes:
+  lower[36] +0x00, upper[36] +0x90, size[36] +0x120, flags[36] +0x1B0, count +0x240, count +0x244. It is copied to mgr+0x154
+  (so count = mgr+0x394/0x398) and the semaphore is given. Each entry is two RAM regions of the same size, as uncached
+  aliases (Canon's own state-0 entry: ~42.7 MB each, fixed shoot-memory areas).
+* Canon's handler (E051F08E) builds the table from the camera's shoot-resource state (RscMgr +0x150). With count 0
+  (LiveView movie mode) algsmgr adds no buffers and the encode stays queued: that is the timeout.
+* _algsmgrRequestEncBufferFreeCBR is E024B790 (leads to SubEncBuffer E0795EF0).
+* Fix in the probe: hook the first 8 bytes of E024B756 (push {r4-r6,lr}; movs r4,r0; mov r5,r1; bne), and if the
+  table arrives with count 0, put two 4 MB fio_malloc regions into it (count 1). Same patch method as the hardware pack
+  hook. Descriptor 'line' stays in PIXELS (EOS R port passes the width, logs "line N px", decodes bit-exact; Canon's own
+  M50 caller fills desc[7] from its capture config). The regions are never freed after algsmgr has seen them: restart the camera.
+* Log lines to read: "resource CBR: called N times, table count seen C ..." (C == 0 confirms the diagnosis),
+  "output region lower/upper: data up to ~X KB" and ML/LOGS/CRXLO.BIN / CRXHI.BIN (what the encoder wrote, whatever
+  the ring list says). "Check candidates" now also dumps mgr+0x150, the semaphore pointer and the table entries Canon
+  itself delivered (take a RAW still in photo mode first to see Canon's real values).
