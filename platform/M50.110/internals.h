@@ -30,3 +30,8 @@
 
 #define CONFIG_TASK_STRUCT_V2_SMP
 #define CONFIG_TASK_ATTR_STRUCT_V5
+
+/** Nick's fork: ML menu closed by itself ~4 s after M.Fn in LiveView.
+ * Same symptom as EOSM/6D: the Canon dialog behind the ML menu (GUI mode
+ * 0x63) times out. Keep poking it every 2 s (see menu_ensure_canon_dialog). */
+#define CONFIG_MENU_TIMEOUT_FIX

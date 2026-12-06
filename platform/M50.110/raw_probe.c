@@ -730,12 +730,17 @@ static void rp_dumpf(void)
 #include "../../modules/raw_video/mlv_rec/mlv.h"
 
 #define RP_REC_FILE     "ML/LOGS/M50TEST.MLV"
-#define RP_REC_SLOTS    24
+/* v5 allocated up to 24 slots "until fio_malloc fails" (~87 MB): that drains
+ * the shoot memory / system heap Canon needs in LiveView and is the prime
+ * suspect for the freeze + reboot on Nick's camera. Keep the ring small. */
+#define RP_REC_SLOTS    3
+#define RP_TRAIL        "ML/LOGS/RECTRAIL.LOG"
 
-static int rp_rec_res = 2;      /* 0 full buffer, 1 active, 2 1920x1080, 3 1280x720, 4 640x360 */
-static int rp_rec_frames = 1;   /* index into rp_rec_frames_tab */
+static int rp_rec_res = 3;      /* 0 full buffer, 1 active, 2 1920x1080, 3 1280x720, 4 640x360 */
+static int rp_rec_frames = 0;   /* index into rp_rec_frames_tab */
+static int rp_rec_to_card = 0;  /* 0: RAM only (no file), 1: also write MLV */
 static int rp_rec_cached = 0;   /* 0 uncached memcpy (proven), 1 cached + cache maintenance */
-static const int rp_rec_frames_tab[] = { 30, 60, 120, 240, 600 };
+static const int rp_rec_frames_tab[] = { 10, 30, 60, 120, 240 };
 
 static volatile int rp_rec_head, rp_rec_tail;   /* ring: producer head, writer tail */
 static volatile int rp_rec_stop, rp_rec_wr_done, rp_rec_wr_err;
@@ -753,6 +758,26 @@ static void rp_dcache_clean_inv(uint32_t start, uint32_t len)
     for (; a < end; a += 32)
         asm volatile("mcr p15, 0, %0, c7, c14, 1" : : "r"(a) : "memory");
     asm volatile("dsb" : : : "memory");
+}
+
+/* one line per step, file closed every time so it survives a crash */
+static void rp_trail(const char *fmt, ...)
+{
+    char buf[160];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf) - 2, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    if (n > (int)sizeof(buf) - 2) n = sizeof(buf) - 2;
+    buf[n++] = '\n';
+    FILE *t = FIO_CreateFileOrAppend(RP_TRAIL);
+    if (!t) return;
+    char ts[24];
+    int m = snprintf(ts, sizeof(ts), "%d ", get_ms_clock());
+    FIO_WriteFile(t, ts, m);
+    FIO_WriteFile(t, buf, n);
+    FIO_CloseFile(t);
 }
 
 static int rp_write_chunked(FILE *f, void *buf, int size)
@@ -782,6 +807,7 @@ static void rp_rec_writer(void *unused)
         rp_rec_write_ms += get_ms_clock() - t0;
         if (n != (int)v->blockSize)
         {
+            rp_trail("writer: short write %d/%d", n, (int)v->blockSize);
             rp_rec_wr_err = 1;
             rp_rec_written_bytes += n;
             break;
@@ -802,9 +828,14 @@ static void rp_rec_test(void)
         rp_busy = 0;
         return;
     }
+    rp_trail("=== REC test start: res %d frames %d copy %s card %d",
+             rp_rec_res, rp_rec_frames_tab[rp_rec_frames],
+             rp_rec_cached ? "cached" : "uncached", rp_rec_to_card);
     FILE *f = rp_open_log();
     int nslots = 0;
     rp_rec_file = 0;
+    rp_rec_stop = 1;
+    rp_rec_wr_done = 1;     /* no writer yet */
 
     int was = rp_enable_lv_raw;
     rp_enable_lv_raw = 1;
@@ -813,7 +844,7 @@ static void rp_rec_test(void)
 
     struct rp_geom g;
     rp_get_geom(&g);
-    rp_log_state(f);
+    rp_trail("raw on, geom %dx%d buf %08X valid %d", g.w, g.h, g.buf, g.valid);
     if (!g.valid)
     {
         NotifyBox(5000, "REC test: raw geometry invalid");
@@ -837,9 +868,11 @@ static void rp_rec_test(void)
     int nframes = rp_rec_frames_tab[rp_rec_frames];
 
     rp_rec_slot_bytes = sizeof(mlv_vidf_hdr_t) + fbytes;
+    rp_trail("crop %dx%d at %d,%d, %d B/frame, alloc %d x %d B", cw, ch, cx, cy, fbytes, RP_REC_SLOTS, rp_rec_slot_bytes);
     for (nslots = 0; nslots < RP_REC_SLOTS; nslots++)
     {
         rp_rec_slot[nslots] = fio_malloc(rp_rec_slot_bytes);
+        rp_trail("slot %d -> %08X", nslots, rp_rec_slot[nslots]);
         if (!rp_rec_slot[nslots]) break;
     }
     my_fprintf(f, "rec: crop %dx%d at (%d,%d) of %dx%d, %d B/frame, %d slots, %d frames, %s copy\n",
@@ -850,11 +883,16 @@ static void rp_rec_test(void)
         goto out;
     }
 
-    rp_rec_file = FIO_CreateFile(RP_REC_FILE);
-    if (!rp_rec_file)
+    if (rp_rec_to_card)
     {
-        NotifyBox(5000, "REC test: cannot create " RP_REC_FILE);
-        goto out;
+        rp_trail("create " RP_REC_FILE);
+        rp_rec_file = FIO_CreateFile(RP_REC_FILE);
+        if (!rp_rec_file)
+        {
+            rp_trail("create failed");
+            NotifyBox(5000, "REC test: cannot create " RP_REC_FILE);
+            goto out;
+        }
     }
 
     /* frame period: 0xD128 looked like ms per frame (30/40/50) - unverified */
@@ -910,7 +948,7 @@ static void rp_rec_test(void)
         ri->raw_info.jpeg.width = cw - ri->raw_info.active_area.x1;
         ri->raw_info.jpeg.height = ch - ri->raw_info.active_area.y1;
         int hb = sizeof(*fh) + sizeof(*ri);
-        if (FIO_WriteFile(rp_rec_file, fh, hb) != hb)
+        if (rp_rec_file && FIO_WriteFile(rp_rec_file, fh, hb) != hb)
         {
             NotifyBox(5000, "REC test: header write failed");
             goto out;
@@ -922,7 +960,13 @@ static void rp_rec_test(void)
     rp_rec_head = rp_rec_tail = 0;
     rp_rec_stop = rp_rec_wr_done = rp_rec_wr_err = 0;
     rp_rec_written_bytes = rp_rec_write_ms = 0;
-    task_create("rp_rec_wr", 0x1a, 0x1000, rp_rec_writer, 0);
+    if (rp_rec_file)
+    {
+        rp_rec_wr_done = 0;
+        rp_trail("start writer task");
+        task_create("rp_rec_wr", 0x1f, 0x2000, rp_rec_writer, 0);
+    }
+    rp_trail("capture loop");
 
     NotifyBox(2000, "REC test: recording %d frames (half-shutter stops)", nframes);
     int captured = 0, missed = 0, ring_full = 0, copy_ms = 0, max_copy = 0, torn = 0;
@@ -942,7 +986,7 @@ static void rp_rec_test(void)
         if (captured) missed += (int)(c - last) - 1;
         else first_ctr = c;
         last = c;
-        if (rp_rec_head - rp_rec_tail >= nslots)
+        if (rp_rec_file && rp_rec_head - rp_rec_tail >= nslots)
         {
             ring_full++;
             continue;
@@ -966,12 +1010,18 @@ static void rp_rec_test(void)
             uint32_t s = (uint32_t)CACHEABLE(src);
             rp_dcache_clean_inv(s, (ch - 1) * g.pitch + cpitch);
             for (int y = 0; y < ch; y++)
+            {
                 memcpy(dst + y * cpitch, (void *)(s + y * g.pitch), cpitch);
+                if ((y & 127) == 127) msleep(1);    /* let Canon tasks run */
+            }
         }
         else
         {
             for (int y = 0; y < ch; y++)
+            {
                 memcpy(dst + y * cpitch, UNCACHEABLE(src + y * g.pitch), cpitch);
+                if ((y & 127) == 127) msleep(1);    /* let Canon tasks run */
+            }
         }
         int dt = get_ms_clock() - t0;
         if (rp_ctr() != c) torn++;          /* a new frame started during the copy */
@@ -979,13 +1029,19 @@ static void rp_rec_test(void)
         max_copy = MAX(max_copy, dt);
         if (rp_rec_cached) sync_caches();   /* push the slot to RAM before the card DMA */
         rp_rec_head++;
+        if (!rp_rec_file) rp_rec_tail = rp_rec_head;   /* RAM only: nothing to write */
         captured++;
+        if (captured == 1 || (captured % 10) == 0)
+            rp_trail("frame %d ctr %X copy %d ms", captured, c, dt);
+        msleep(1);
     }
     int t_cap = get_ms_clock() - t_start;
     uint32_t canon_frames = last - first_ctr + 1;
 
+    rp_trail("capture done: %d frames, %d missed, %d ring-full, %d ms", captured, missed, ring_full, t_cap);
     rp_rec_stop = 1;
     for (int t = 0; t < 600 && !rp_rec_wr_done; t++) msleep(100);
+    rp_trail("writer %s, %d frames written", rp_rec_wr_done ? "done" : "STUCK", rp_rec_tail);
     int t_total = get_ms_clock() - t_start;
 
     int wkbs = rp_rec_write_ms ? (int)((uint64_t)rp_rec_written_bytes / rp_rec_write_ms) : 0;
@@ -1005,6 +1061,8 @@ static void rp_rec_test(void)
               wkbs, rp_rec_wr_err ? " ERR" : "");
 
 out:
+    rp_trail("cleanup");
+    rp_rec_stop = 1;
     if (rp_rec_file)
     {
         if (!rp_rec_wr_done) msleep(2000);
@@ -1013,9 +1071,10 @@ out:
     }
     rp_lv_raw_stop(f);
     /* only free the ring once the writer is surely gone */
-    if (rp_rec_wr_done || nslots < 2 || !rp_rec_stop)
+    if (rp_rec_wr_done)
         for (int i = 0; i < nslots; i++) fio_free(rp_rec_slot[i]);
     if (f) FIO_CloseFile(f);
+    rp_trail("=== REC test end");
     rp_busy = 0;
 }
 
@@ -1068,14 +1127,22 @@ static struct menu_entry rp_menu[] = {
                 .name   = "REC test: frames",
                 .priv   = &rp_rec_frames,
                 .max    = 4,
-                .choices = CHOICES("30", "60", "120", "240", "600"),
+                .choices = CHOICES("10", "30", "60", "120", "240"),
+            },
+            {
+                .name   = "REC test: write to card",
+                .priv   = &rp_rec_to_card,
+                .max    = 1,
+                .choices = CHOICES("OFF (RAM only)", "ON (M50TEST.MLV)"),
+                .help   = "OFF: only copies frames in RAM, to test capture speed safely.",
+                .help2  = "Step-by-step trail: ML/LOGS/RECTRAIL.LOG",
             },
             {
                 .name   = "REC test: copy method",
                 .priv   = &rp_rec_cached,
                 .max    = 1,
                 .choices = CHOICES("Uncached", "Cached+flush"),
-                .help   = "Uncached: proven, slow. Cached+flush: experimental, faster?",
+                .help   = "Uncached: proven (DNG uses it). Cached+flush: experimental.",
             },
             {
                 .name   = "Start raw REC test",
