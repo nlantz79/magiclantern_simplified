@@ -191,6 +191,11 @@ void bmp_idle_copy(int direction, int fullsize)
 // but this struct is not yet determined for 200D
 extern int XimrExe(void *);
 extern struct semaphore *winsys_sem;
+#if defined(CONFIG_M50) && !defined(CONFIG_COMPOSITOR_XCM)
+static uint32_t last_px[64];
+static int have_px = 0;
+volatile int m50_refresh_cnt = 0;
+#endif
 void refresh_yuv_from_rgb(void)
 {
     // get our indexed buffer, convert into our real rgb buffer
@@ -217,6 +222,41 @@ void refresh_yuv_from_rgb(void)
     {
         rgb_data = (uint32_t *)rgb_vram_info->bitmap_data;
     }
+#if defined(CONFIG_M50) && !defined(CONFIG_COMPOSITOR_XCM)
+    /* v12 diag: did anyone else write our pixels since our last refresh
+     * ('X' = Canon paints over us), and does Canon change the Ximr context
+     * ('Z' = e.g. a layer switched off)? Logged at most once a second,
+     * only while the ML menu is open. RAM reads only. */
+    if (rgb_data)
+    {
+        extern void m50_mevt_log(char kind, int a, int b, int c);
+        extern int gui_menu_shown(void);
+        static int last_x = 0;
+        static uint32_t ctx[64];
+        static int have_ctx = 0;
+        int mism = 0, opaque = 0;
+        if (have_px)
+            for (int k = 0; k < 64; k++)
+            {
+                if (!(last_px[k] & 0xFF000000)) continue;
+                opaque++;
+                if (rgb_data[(k * 7919 * 37) % BMP_VRAM_SIZE] != last_px[k]) mism++;
+            }
+        uint32_t *cx = (uint32_t *)XIMR_CONTEXT;
+        int changed = 0, first = -1;
+        for (int k = 0; k < 64; k++)
+            if (have_ctx && cx[k] != ctx[k]) { changed++; if (first < 0) first = k; }
+        int now = get_ms_clock();
+        if (gui_menu_shown() && (now - last_x >= 1000 || (mism && opaque && mism * 2 > opaque)))
+        {
+            last_x = now;
+            m50_mevt_log('X', mism, opaque, (int)rgb_vram_info);
+            if (changed) m50_mevt_log('Z', changed, first * 4, (int)cx[first]);
+        }
+        for (int k = 0; k < 64; k++) ctx[k] = cx[k];
+        have_ctx = 1;
+    }
+#endif
     else
     {
         DryosDebugMsg(0, 15, "rgb_vram_info was NULL, can't refresh OSD");
@@ -274,6 +314,16 @@ void refresh_yuv_from_rgb(void)
     }
 #endif
 
+#if defined(CONFIG_M50) && !defined(CONFIG_COMPOSITOR_XCM)
+    if (rgb_vram_info)
+    {
+        /* remember what we wrote at the 64 sample points (see 'X' above) */
+        uint32_t *rd = (uint32_t *)rgb_vram_info->bitmap_data;
+        for (int k = 0; k < 64; k++) last_px[k] = rd[(k * 7919 * 37) % BMP_VRAM_SIZE];
+        have_px = 1;
+    }
+    m50_refresh_cnt++;
+#endif
     // trigger Ximr to render to OSD from RGB buffer
 #ifdef CONFIG_DIGIC_VI
     XimrExe((void *)XIMR_CONTEXT);

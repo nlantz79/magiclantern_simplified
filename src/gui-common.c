@@ -458,6 +458,14 @@ int handle_common_events_by_feature(struct event * event)
     /* log button codes, if enabled from the Debug menu */
     spy_event(event);
 
+#ifdef CONFIG_M50
+    /* Nick's fork: stop keys / card door while the raw REC test runs */
+    {
+        extern int m50_rec_key(struct event * event);
+        if (m50_rec_key(event) == 0) return 0;
+    }
+#endif
+
 #ifdef FEATURE_POWERSAVE_LIVEVIEW
     // these are required for correct shutdown from "LV paused" state
     if (event->param == GMT_GUICMD_START_AS_CHECK || 

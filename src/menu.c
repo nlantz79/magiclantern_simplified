@@ -214,6 +214,8 @@ static struct { int t; char kind; int a, b, c; } mevt[MEVT_N];
 static volatile int mevt_head = 0, mevt_tail = 0, mevt_dropped = 0;
 static volatile int menu_close_reason = 0;
 static volatile int m50_last_event_ms = 0;   /* last GUI event seen while the menu is open */
+volatile int m50_redraw_cnt = 0;               /* menu_redraw_do calls that drew (v12 diag) */
+extern volatile int m50_refresh_cnt;           /* bmp.c: RGBA refresh + XimrExe calls */
 void m50_mevt_log(char kind, int a, int b, int c);
 static void mevt_log(char kind, int a, int b, int c) { m50_mevt_log(kind, a, b, c); }
 void m50_mevt_log(char kind, int a, int b, int c)
@@ -4772,6 +4774,9 @@ static void
 menu_redraw_do()
 {
     menu_damage = 0;
+#ifdef CONFIG_M50
+    m50_redraw_cnt++;
+#endif
     //~ g_submenu_width = 720;
 
     if (!DISPLAY_IS_ON)
@@ -5872,6 +5877,21 @@ menu_task( void* unused )
             {
                 last_marv = _rgb_vram_info;
                 mevt_log('M', (int)_rgb_vram_info, (int)rgb_vram_info, 0);
+            }
+            /* v12: once a second while the menu is open, log how many menu
+             * redraws and RGBA refreshes really happened, plus the flags
+             * that can suppress them ('R'). Answers: does ML stop drawing
+             * when the menu vanishes, or does Canon hide/overpaint it? */
+            static int last_r = 0, r0 = 0, f0 = 0;
+            if (menu_shown && get_ms_clock() - last_r >= 1000)
+            {
+                last_r = get_ms_clock();
+                int fl = (menu_help_active ? 1 : 0) | (menu_lv_transparent_mode ? 2 : 0) |
+                         (menu_redraw_blocked ? 4 : 0) | (DISPLAY_IS_ON ? 8 : 0) |
+                         (redraw_flood_stop ? 16 : 0) | (ml_refresh_display_needed ? 32 : 0);
+                mevt_log('R', m50_redraw_cnt - r0, m50_refresh_cnt - f0, fl);
+                r0 = m50_redraw_cnt; f0 = m50_refresh_cnt;
+                menu_damage = 1;    /* force a full redraw at least once a second */
             }
             mevt_flush();
         }

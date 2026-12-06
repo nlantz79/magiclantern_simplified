@@ -43,6 +43,7 @@
 #include <raw.h>
 #include <chdk-dng.h>
 #include <config.h>
+#include <property.h>
 
 #define RP_LOG          "ML/LOGS/RAWPRB.LOG"
 #define RP_DUMP         "ML/LOGS/RAWBUF.BIN"
@@ -783,8 +784,48 @@ static volatile uint32_t rp_rec_written_bytes;
 static volatile int rp_rec_write_ms;
 static void *rp_rec_slot[RP_REC_SLOTS];
 static int rp_rec_nslots = 1;
+static uint32_t rp_rec_hdr_buf[(sizeof(mlv_file_hdr_t) + 3) / 4];
+static int rp_rec_hdr_valid = 0;
 static int rp_rec_slot_bytes;
 static FILE *rp_rec_file;
+
+/* v12: stopping. HALFSHUTTER_PRESSED is 0 on M50 (no RAM flag found), so
+ * get_halfshutter_pressed() never fired and "until half-press" ran forever
+ * (probe11). Now: GUI events seen in gui-common.c (half-shutter 0x5B as
+ * defined in gui.h - unverified, SET, M.Fn/trash 0x1A - both verified in
+ * MENUEVT) and PROP_HALF_SHUTTER request a stop; card door event too. */
+static volatile int rp_rec_active = 0;
+static volatile int rp_rec_stop_req = 0;    /* event code that stopped it (+0x10000 for prop) */
+static volatile int rp_keylog[24];
+static volatile int rp_keylog_n = 0;
+static volatile int rp_halfprop_n = 0;
+
+int m50_rec_key(struct event * event)
+{
+    if (!rp_rec_active || !event) return 1;
+    int p = event->param;
+    if (rp_keylog_n < (int)COUNT(rp_keylog)) rp_keylog[rp_keylog_n++] = p;
+    if (p == GMT_GUICMD_OPEN_SLOT_COVER || p == GMT_GUICMD_START_AS_CHECK || p == GMT_GUICMD_LOCK_OFF)
+    {
+        rp_rec_stop_req = p;        /* card door / power: stop now, let Canon go on */
+        return 1;
+    }
+    if (p == BGMT_PRESS_HALFSHUTTER || p == BGMT_PRESS_SET || p == BGMT_TRASH)
+    {
+        if (!rp_rec_stop_req) rp_rec_stop_req = p;
+        return 0;                   /* swallow: don't open menus while recording */
+    }
+    return 1;
+}
+
+PROP_HANDLER(PROP_HALF_SHUTTER)
+{
+    if (len >= 1 && ((uint8_t *)buf)[0])
+    {
+        rp_halfprop_n++;
+        if (rp_rec_active && !rp_rec_stop_req) rp_rec_stop_req = (int)(0x10000 | PROP_HALF_SHUTTER);
+    }
+}
 
 /* per-frame timing, dumped to ML/LOGS/RECFRM.CSV after a run (tearing study) */
 #define RP_FT_MAX 2000
@@ -943,6 +984,8 @@ static void rp_rec_test(void)
     FILE *f = rp_open_log();
     int nslots = 0;
     rp_rec_file = 0;
+    rp_rec_hdr_valid = 0;
+    rp_rec_active = 0;
     rp_rec_stop = 1;
     rp_rec_wr_done = 1;     /* no writer yet */
 
@@ -1008,9 +1051,9 @@ static void rp_rec_test(void)
                rp_rec_slot_bytes - sizeof(mlv_vidf_hdr_t) - fbytes);
     }
     rp_rec_nslots = nslots;
-    my_fprintf(f, "rec: crop %dx%d at (%d,%d) of %dx%d, %d bit, keep 1/%d, %d B/frame, %d slots, %d frames, %s copy, est %d fps x100\n",
+    my_fprintf(f, "rec: crop %dx%d at (%d,%d) of %dx%d, %d bit, keep 1/%d, %d B/frame, %d slots, %d frames, %s copy, est %d.%02d fps\n",
                cw, ch, cx, cy, g.w, g.h, bits, skip, fbytes, nslots, nframes, rp_rec_cached ? "cached" : "uncached",
-               rp_est_fps100(rp_rec_slot_bytes));
+               rp_est_fps100(rp_rec_slot_bytes) / 100, rp_est_fps100(rp_rec_slot_bytes) % 100);
     if (nslots < 2)
     {
         NotifyBox(5000, "REC test: not enough memory (%d slots)", nslots);
@@ -1081,6 +1124,8 @@ static void rp_rec_test(void)
         ri->raw_info.jpeg.y = 0;
         ri->raw_info.jpeg.width = cw - ri->raw_info.active_area.x1;
         ri->raw_info.jpeg.height = ch - ri->raw_info.active_area.y1;
+        memcpy((void *)rp_rec_hdr_buf, fh, sizeof(*fh));
+        rp_rec_hdr_valid = 1;
         int hb = sizeof(*fh) + sizeof(*ri);
         /* pad the file header to 512 B with a NULL block (MLV skips it) */
         int pad = (RP_ALIGN - hb % RP_ALIGN) % RP_ALIGN;
@@ -1115,9 +1160,21 @@ static void rp_rec_test(void)
         rp_trail("start writer task");
         task_create("rp_rec_wr", 0x19, 0x2000, rp_rec_writer, 0);
     }
-    rp_trail("capture loop: %s, %d bit, keep 1/%d, %d slots, ovf %s, est %d fps x100",
-             until_half ? "until half-press" : "fixed count", bits, skip, nslots,
-             rp_rec_ovf_stop ? "stop" : "drop", rp_est_fps100(rp_rec_slot_bytes));
+    int est = rp_est_fps100(rp_rec_slot_bytes);
+    /* stop before the card is full (free space read once, 64 MB margin) */
+    uint32_t free_kb = 0xFFFFFFFF;
+    if (rp_rec_file)
+    {
+        int f32 = get_free_space_32k(get_shooting_card());
+        if (f32 > 0) free_kb = (uint32_t)f32 * 32;
+    }
+    rp_trail("capture loop: %s, %d bit, keep 1/%d, %d slots, ovf %s, est %d.%02d fps, card free %d MB",
+             until_half ? "until half-press/SET/M.Fn" : "fixed count", bits, skip, nslots,
+             rp_rec_ovf_stop ? "stop" : "drop", est / 100, est % 100,
+             free_kb == 0xFFFFFFFF ? -1 : (int)(free_kb / 1024));
+    rp_rec_stop_req = 0;
+    rp_keylog_n = 0;
+    rp_rec_active = 1;
 
     if (until_half)
         NotifyBox(2000, "REC test: recording until half-shutter");
@@ -1125,12 +1182,15 @@ static void rp_rec_test(void)
         NotifyBox(2000, "REC test: recording %d frames (half-shutter stops)", nframes);
     uint32_t file_bytes = 0;
     int captured = 0, missed = 0, ring_full = 0, copy_ms = 0, max_copy = 0, torn = 0, ovf_stop = 0;
+    const char *stop_why = 0;
+    int last_note = 0;
     uint32_t last = rp_ctr(), first_ctr = 0, last_k = 0;
     int t_start = get_ms_clock();
     uint64_t us0 = get_us_clock();
     while (captured < nframes)
     {
-        if (get_halfshutter_pressed() || rp_rec_wr_err || !lv) break;
+        if (rp_rec_stop_req || get_halfshutter_pressed() || rp_rec_wr_err || !lv) break;
+        if (rp_rec_file && file_bytes / 1024 + 65536 > free_kb) { stop_why = "card full"; break; }
         if (get_ms_clock() - t_start > 600000) break;   /* 10 min safety */
         if (rp_rec_file && file_bytes > 4000u * 1024 * 1024 - 2 * rp_rec_slot_bytes) break;  /* FAT32 4 GB */
         uint32_t c = rp_ctr();
@@ -1217,13 +1277,39 @@ static void rp_rec_test(void)
          * held the card, i.e. 6-13 LV frames lost every 10 (RECFRM.CSV),
          * and the frames right after a stall were the torn ones. Progress
          * now lives in rp_ft[] and goes to RECFRM.CSV after the run. */
+        /* on-screen progress about once a second (NotifyBox only sets text,
+         * its own task draws) */
+        if (get_ms_clock() - last_note > 1000)
+        {
+            last_note = get_ms_clock();
+            NotifyBox(1500, "REC %d fr %ds - half-press/SET/M.Fn stops", captured, (last_note - t_start) / 1000);
+        }
         msleep(1);
     }
+    rp_rec_active = 0;
     int t_cap = get_ms_clock() - t_start;
+    if (!stop_why)
+    {
+        int r = rp_rec_stop_req;
+        stop_why = captured >= nframes ? "frame count" :
+                   r == BGMT_PRESS_HALFSHUTTER ? "half-press (0x5B)" :
+                   r == (int)(0x10000 | PROP_HALF_SHUTTER) ? "half-press (prop)" :
+                   r == BGMT_PRESS_SET ? "SET" : r == BGMT_TRASH ? "M.Fn" :
+                   r == GMT_GUICMD_OPEN_SLOT_COVER ? "card door opened" :
+                   r ? "power/other event" :
+                   ovf_stop ? "ring full" : rp_rec_wr_err ? "write error" : !lv ? "LV left" : "time/size cap";
+    }
     uint32_t canon_frames = last - first_ctr + 1;
 
-    rp_trail("capture done: %d frames, %d missed, %d ring-full, %d ms%s", captured, missed, ring_full, t_cap,
-             ovf_stop ? ", stopped: ring full" : "");
+    rp_trail("capture done: %d frames, %d missed, %d ring-full, %d ms, stop: %s (req %X, half-prop %d)",
+             captured, missed, ring_full, t_cap, stop_why, rp_rec_stop_req, rp_halfprop_n);
+    {
+        char kl[24 * 5 + 4]; int n = 0;
+        for (int j = 0; j < rp_keylog_n && n < (int)sizeof(kl) - 6; j++)
+            n += snprintf(kl + n, sizeof(kl) - n, "%X ", rp_keylog[j]);
+        kl[n] = 0;
+        rp_trail("events during REC: %s", n ? kl : "(none)");
+    }
     rp_rec_stop = 1;
     for (int t = 0; t < 300 && !rp_rec_wr_done; t++)
     {
@@ -1277,6 +1363,22 @@ out:
         if (!rp_rec_wr_done) msleep(2000);
         FIO_CloseFile(rp_rec_file);
         rp_rec_file = 0;
+        /* v12: finalise: rewrite the MLVI header with the real frame count.
+         * O_RDWR open does not truncate and starts at 0 (same path as
+         * FIO_CreateFileOrAppend, which works on this camera). */
+        if (rp_rec_wr_done && rp_rec_hdr_valid)
+        {
+            FILE *hf = FIO_OpenFile(RP_REC_FILE, O_RDWR | O_SYNC);
+            if (hf)
+            {
+                mlv_file_hdr_t *fh = (void *)rp_rec_hdr_buf;
+                fh->videoFrameCount = rp_rec_tail;
+                int w = FIO_WriteFile(hf, fh, sizeof(*fh));
+                FIO_CloseFile(hf);
+                rp_trail("header finalised: %d frames (%d)", rp_rec_tail, w);
+            }
+            else rp_trail("header finalise: open failed");
+        }
     }
     rp_lv_raw_stop(f);
     /* only free the ring once the writer is surely gone */
