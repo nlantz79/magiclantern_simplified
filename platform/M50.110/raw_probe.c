@@ -40,6 +40,8 @@
 #include <notify_box.h>
 #include <fio-ml.h>
 #include <version.h>
+#include <raw.h>
+#include <chdk-dng.h>
 
 #define RP_LOG          "ML/LOGS/RAWPRB.LOG"
 #define RP_DUMP         "ML/LOGS/RAWBUF.BIN"
@@ -289,11 +291,9 @@ out:
  *  - 0xD1D8 increments once per LV frame (~40 ms), 0xD130 looks like a
  *    millisecond frame timestamp advancing by the value in 0xD128 (40/50).
  * All of this is from ONE mode; other modes (movie, zoom) may differ.
+ * UPDATE (probe 2): in photo LV and 1080p movie the frame was 2096 px wide
+ * (pitch 3668, OB 88 cols / 34 rows); v3 reads geometry from Canon (0x12748).
  */
-#define RP_PITCH_PHOTO_LV   7644        /* bytes per row, measured in photo LV */
-#define RP_WIDTH_PHOTO_LV   4368        /* pixels per row, incl. optical black */
-#define RP_ACTIVE_X1        264
-#define RP_ACTIVE_Y1        34
 #define RP_FRAME_CTR_ADDR   0xD1D8
 #define RP_SNAP_MAX         (16 * 1024 * 1024)
 #define RP_SNAP_CHUNK       (1024 * 1024)
@@ -335,6 +335,180 @@ static int rp_px14(uint32_t buf, int pitch, int x, int y)
     }
 }
 
+/*
+ * ---- v3: Canon's own LV raw state (found in Nick's ROM dump, fw 1.1.0) ----
+ *
+ * ROM facts (static analysis of ROM0, addresses in Canon fw 1.1.0):
+ *  - eventproc table: lv_save_raw -> 0xE00DB9BC, lv_raw_dump -> 0xE00DBA60,
+ *    lv_set_mm -> 0xE080CE5E, lv_set_raw -> 0xE080CD9C.
+ *  - lv_raw_dump gets its address from 0xE080D4EC = MEM(0x12748 + 0x58)
+ *    and its size from 0xE080D4DA = MEM(+0x10) * MEM(+0x14) * 7 / 4
+ *    (=> +0x10 width px, +0x14 height lines, 14 bits per pixel, no padding).
+ *  - per-frame setup at 0xE080D36E picks width/height from one of the
+ *    (+0x18,+0x1C) (+0x20,+0x24) (+0x2C,+0x30) (+0x34,+0x38) pairs by mode,
+ *    copies the destination buffer into +0x58, then programs EDMAC
+ *    channel 3 (set size 0xE054A9BA, set address 0xE054A9AE, 0xE054A46E).
+ *  - DMAC table at 0xE0DD7BA0: channel 3 MMIO base = 0xD0420200.
+ *    (We do NOT touch that MMIO here.)
+ * Runtime values must still be confirmed on the camera: that is what
+ * "Log Canon raw state" is for.
+ */
+#define RP_CANON_RAW_STATE  0x12748
+#define RP_CS(off)          MEM(UNCACHEABLE(RP_CANON_RAW_STATE + (off)))
+
+struct rp_geom
+{
+    uint32_t buf;
+    int w, h, pitch;
+    int x1, y1;         /* first active (non optical-black) column / row */
+    int valid;
+};
+
+static void rp_get_geom(struct rp_geom *g)
+{
+    g->buf = RP_CS(0x58);
+    g->w = RP_CS(0x10);
+    g->h = RP_CS(0x14);
+    g->pitch = g->w * 7 / 4;
+    /* optical black, measured from Nick's dumps (not from ROM):
+     * 2096-wide modes: 88 columns; 4368-wide: 264; top: 34 rows in all */
+    g->x1 = (g->w == 2096) ? 88 : (g->w == 4368) ? 264 : 0;
+    g->y1 = 34;
+    g->valid = rp_valid_ram_ptr(g->buf) &&
+               g->w >= 256 && g->w <= 8192 && (g->w % 8) == 0 &&
+               g->h >= 64 && g->h <= 5000 &&
+               (uint32_t)CACHEABLE(g->buf) + g->pitch * g->h <= RP_RAM_SIZE;
+}
+
+static void rp_log_state(FILE *f)
+{
+    if (!f) return;
+    struct rp_geom g;
+    rp_get_geom(&g);
+    my_fprintf(f, "canon raw state @%X:", RP_CANON_RAW_STATE);
+    for (int o = 0; o <= 0x68; o += 4)
+        my_fprintf(f, "%s%02X=%X", (o % 32) ? " " : "\n  ", o, RP_CS(o));
+    my_fprintf(f, "\ngeom: buf=%08X w=%d h=%d pitch=%d frame=%d valid=%d (D1C8=%08X D1C4=%08X)\n",
+               g.buf, g.w, g.h, g.pitch, g.pitch * g.h, g.valid,
+               MEM(UNCACHEABLE(RP_RAW_PTR_ADDR)), MEM(UNCACHEABLE(RP_RAW_SIZE_ADDR)));
+}
+
+static void rp_log_state_menu(void)
+{
+    if (rp_busy) return;
+    rp_busy = 1;
+    FILE *f = rp_open_log();
+    int was = rp_enable_lv_raw;
+    rp_enable_lv_raw = 1;
+    if (lv) rp_lv_raw_start(f);
+    rp_enable_lv_raw = was;
+    rp_log_state(f);
+    struct rp_geom g;
+    rp_get_geom(&g);
+    NotifyBox(5000, "raw state: %dx%d buf %08X %s", g.w, g.h, g.buf, g.valid ? "OK" : "INVALID");
+    rp_lv_raw_stop(f);
+    if (f) FIO_CloseFile(f);
+    rp_busy = 0;
+}
+
+/* mean of optical black (left columns), 14-bit */
+static int rp_black(uint32_t buf, int pitch, int x1, int y0, int y1)
+{
+    int xe = (x1 > 24) ? x1 - 8 : 64;
+    int sum = 0, n = 0;
+    for (int y = y0; y < y1; y += 4)
+        for (int x = 8; x < xe; x += 4)
+        {
+            sum += rp_px14(buf, pitch, x, y);
+            n++;
+        }
+    return n ? sum / n : 0;
+}
+
+/* One LiveView raw frame -> ML/LOGS/M50RAW.DNG (uses ML's chdk-dng writer). */
+static void rp_save_dng(void)
+{
+    if (rp_busy) return;
+    rp_busy = 1;
+    if (!lv)
+    {
+        NotifyBox(3000, "RAW probe: enter LiveView first");
+        rp_busy = 0;
+        return;
+    }
+    FILE *f = rp_open_log();
+    void *copy = 0;
+
+    int was = rp_enable_lv_raw;
+    rp_enable_lv_raw = 1;
+    rp_lv_raw_start(f);
+    rp_enable_lv_raw = was;
+
+    rp_log_state(f);
+    struct rp_geom g;
+    rp_get_geom(&g);
+    if (!g.valid)
+    {
+        NotifyBox(5000, "DNG: raw geometry invalid (%dx%d), see log", g.w, g.h);
+        goto out;
+    }
+    int size = g.pitch * g.h;
+    copy = fio_malloc(size);
+    if (!copy)
+    {
+        my_fprintf(f, "dng: fio_malloc(%d) failed\n", size);
+        NotifyBox(4000, "DNG: out of memory");
+        goto out;
+    }
+    rp_wait_frame(200);
+    int t0 = get_ms_clock();
+    uint32_t c0 = rp_ctr();
+    memcpy(copy, UNCACHEABLE(g.buf), size);
+    uint32_t c1 = rp_ctr();
+    int t1 = get_ms_clock();
+
+    int black = rp_black((uint32_t)copy, g.pitch, g.x1, g.y1, g.h);
+
+    /* borrow ML's global raw_info (unused on this cam: no CONFIG_RAW_LIVEVIEW),
+     * so the DNG thumbnail code (raw_get_pixel) reads our copy; restore after. */
+    struct raw_info saved = raw_info;
+    raw_info.buffer = copy;
+    raw_info.width = g.w;
+    raw_info.height = g.h;
+    raw_info.pitch = g.pitch;
+    raw_info.frame_size = size;
+    raw_info.bits_per_pixel = 14;
+    raw_info.black_level = black;
+    raw_info.white_level = 16383;   /* PLACEHOLDER: real white level not measured yet */
+    /* CFA: Bayer phase guessed from a warm-lit indoor scene (R>B);
+     * start the active area one pixel in so it begins on the guessed R site. */
+    raw_info.active_area.y1 = g.y1 + 1;
+    raw_info.active_area.x1 = g.x1 + 1;
+    raw_info.active_area.y2 = g.h - ((g.h - g.y1 - 1) & 1);
+    raw_info.active_area.x2 = g.w - ((g.w - g.x1 - 1) & 1);
+    raw_info.jpeg.x = 0;
+    raw_info.jpeg.y = 0;
+    raw_info.jpeg.width = raw_info.active_area.x2 - raw_info.active_area.x1;
+    raw_info.jpeg.height = raw_info.active_area.y2 - raw_info.active_area.y1;
+    raw_info.exposure_bias[0] = 0;
+    raw_info.exposure_bias[1] = 1;
+    raw_info.cfa_pattern = 0x02010100;
+
+    NotifyBox(10000, "DNG: writing %dx%d...", g.w, g.h);
+    int ok = save_dng("M50RAW.DNG", &raw_info);
+    raw_info = saved;
+
+    my_fprintf(f, "dng: %dx%d pitch %d copy %d ms frames %X->%X black=%d white=16383(placeholder) ok=%d -> M50RAW.DNG (card root)\n",
+               g.w, g.h, g.pitch, t1 - t0, c0, c1, black, ok);
+    NotifyBox(5000, ok ? "DNG saved: M50RAW.DNG (%dx%d)" : "DNG FAILED (%dx%d)", g.w, g.h);
+
+out:
+    rp_lv_raw_stop(f);
+    if (copy) fio_free(copy);
+    if (f) FIO_CloseFile(f);
+    rp_busy = 0;
+}
+
 /* Grab one whole raw frame into RAM as fast as possible, then save it. */
 static void rp_snapshot(void)
 {
@@ -368,7 +542,11 @@ static void rp_snapshot(void)
         NotifyBox(4000, "RAW probe: no valid buffer ptr");
         goto out;
     }
+    rp_log_state(f);
+    struct rp_geom g;
+    rp_get_geom(&g);
     uint32_t len = (sz && sz <= RP_SNAP_MAX) ? sz : RP_SNAP_MAX;
+    if (g.valid && g.buf == ptr) len = g.pitch * g.h;  /* just the frame */
     if ((uint32_t)CACHEABLE(ptr) + len > RP_RAM_SIZE)
         len = RP_RAM_SIZE - (uint32_t)CACHEABLE(ptr);
 
@@ -447,29 +625,26 @@ static void rp_spotmeter(void)
     rp_lv_raw_start(f);
     rp_enable_lv_raw = was;
 
-    uint32_t ptr = MEM(UNCACHEABLE(RP_RAW_PTR_ADDR));
-    if (!rp_valid_ram_ptr(ptr))
+    rp_log_state(f);
+    struct rp_geom g;
+    rp_get_geom(&g);
+    if (!g.valid)
     {
-        NotifyBox(4000, "RAW probe: no valid buffer ptr");
+        NotifyBox(4000, "RAW probe: raw geometry invalid (%dx%d)", g.w, g.h);
         goto out;
     }
-
-    const int pitch = RP_PITCH_PHOTO_LV;
+    /* v2 used a fixed 7644-byte pitch, which was wrong in Nick's modes
+     * (real pitch there: 3668), so v2 read stale memory. Use Canon's values. */
+    const uint32_t ptr = g.buf;
+    const int pitch = g.pitch;
     /* centre of the region we know is valid (rows 34..~1090 seen so far) */
-    const int cx = RP_ACTIVE_X1 + (RP_WIDTH_PHOTO_LV - RP_ACTIVE_X1) / 2;
-    const int cy = RP_ACTIVE_Y1 + 500;
+    const int cx = (g.x1 + g.w) / 2;
+    const int cy = (g.y1 + g.h) / 2;
 
     for (int it = 0; it < 40; it++)
     {
         /* black: optical black columns 16..239 */
-        int bsum = 0, bn = 0;
-        for (int y = cy - 16; y < cy + 16; y += 2)
-            for (int x = 16; x < 240; x += 8)
-            {
-                bsum += rp_px14(ptr, pitch, x, y);
-                bn++;
-            }
-        int black = bn ? bsum / bn : 0;
+        int black = rp_black(ptr, pitch, g.x1, cy - 16, cy + 16);
 
         /* 32x32 box at centre, all four Bayer channels */
         int sum = 0, n = 0, mx = 0;
@@ -533,6 +708,21 @@ static struct menu_entry rp_menu[] = {
                 .icon_type = IT_ACTION,
                 .help   = "In LiveView: copies RAM at ptr from 0xD1C8 to ML/LOGS/RAWBUF.BIN.",
                 .help2  = "Max 8 MB. Refuses if the pointer is not a RAM address.",
+            },
+            {
+                .name   = "Save raw frame as DNG",
+                .priv   = rp_save_dng,
+                .select = run_in_separate_task,
+                .icon_type = IT_ACTION,
+                .help   = "One LiveView raw frame -> M50RAW.DNG on the card root.",
+                .help2  = "Uses Canon's width/height. White level is a placeholder.",
+            },
+            {
+                .name   = "Log Canon raw state",
+                .priv   = rp_log_state_menu,
+                .select = run_in_separate_task,
+                .icon_type = IT_ACTION,
+                .help   = "Logs Canon's LV raw struct (0x12748): size, buffer, mode.",
             },
             {
                 .name   = "Snapshot full raw frame",
