@@ -107,3 +107,14 @@ counters 0/0, EncBufNum (mgr+0x394/+0x398) 0/0 before and after.
   The first patch (page 0) is fine, the second distinct 1 MB section used L2 table 1 -> corruption -> freeze.
 - Fix (v24, 4d625566d): space = (0x10000 + 0x400 + sizeof(info)) * pages + L1 + 0x300; hooks applied one at a time, each logged before.
   `_bss_end` 0x16e300 (reserve 0x92A90, Canon keeps 0x81E90, minimum 0x80010).
+
+### v24 (9_CRX_mmu_fix_4d625566d) result: THE ENCODER RUNS (probe28)
+- All 4 hooks applied (pool 3 pages / 3 L2 tables). Trace: algsmgr task entered algsmgrStartEncode (E024BBA4), posted ONE request
+  (E0571970, cbr1 E024B757, ctx = mgr 0082F884, cbr2 E024B791), and RscMgr's dispatcher (E051FADA) got that type 0x47 message
+  in state +0x150 = 0 - but never called the CBR (queued/pending: Canon's manager holds the request in LiveView movie mode).
+- Self-answering the request with our two 4 MB regions (calling E024B757 ourselves) unblocked algsmgr: callback after ~200 ms,
+  GetMainHeader 52 B (words 300000FF 00000001 30080000 8C040000 ...: 0x830 x 0x48C), GetRingList 9 entries: 4 data entries of
+  ~1.08-1.10 MB (two in each region) + empty ones. Total 4,347,728 B vs raw 4,269,552 B = NO compression (about 14.3 bits/px).
+- The log ended "not run" only because the plausibility branch ("total > raw") never set the NotifyBox string (fixed in v25).
+- Hypothesis: input was read in the wrong layout (packed 14-bit blocks read as 16-bit words). v25 saves everything and, if A
+  does not compress, runs trial B with one 16-bit word per pixel.
