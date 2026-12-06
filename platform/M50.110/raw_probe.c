@@ -958,15 +958,15 @@ static void rp_rec_writer(void *unused)
         int n;
         if (rp_rec_zc_run)
         {
-            /* v17 zero-copy: 512 B header block, then the rows straight from
-             * the redirect buffer Canon has finished with */
-            n = rp_write_chunked(rp_rec_file, v, RP_ZC_HDR);
-            if (n == RP_ZC_HDR)
-            {
-                void *d = (void *)(rp_rd_buf[rp_rec_tail % rp_rd_n] + rp_zc_off);
-                int m = rp_write_chunked(rp_rec_file, d, v->blockSize - RP_ZC_HDR);
-                n = m < 0 ? n : n + m;
-            }
+            /* v17 zero-copy: header + rows straight from the redirect buffer
+             * Canon has finished with. v18: one write instead of two - probe17
+             * wrote 40 MB/s with a separate 512 B header write per frame vs
+             * 46-50 MB/s for the copy path. The header goes into the 512 B
+             * just before the first row (row cy-1, outside the crop, or the
+             * spare in front of the buffer); Canon rewrites it next pass. */
+            void *d = (void *)(rp_rd_buf[rp_rec_tail % rp_rd_n] + rp_zc_off - RP_ZC_HDR);
+            memcpy(d, v, RP_ZC_HDR);
+            n = rp_write_chunked(rp_rec_file, d, v->blockSize);
         }
         else
             n = rp_write_chunked(rp_rec_file, v, v->blockSize);
@@ -1181,9 +1181,11 @@ static int rp_rd_start(FILE *f, struct rp_geom *g)
     uint32_t bytes = g->pitch * g->h + 4096;
     for (int i = 0; i < rp_rd_n; i++)
     {
-        rp_rd_mem[i] = fio_malloc(bytes + 64);
+        rp_rd_mem[i] = fio_malloc(bytes + 64 + RP_ZC_HDR);
         if (!rp_rd_mem[i]) { rp_trail("redirect: alloc %d failed", i); rp_rd_free(); return 0; }
-        rp_rd_buf[i] = (uint32_t)UNCACHEABLE(((uint32_t)rp_rd_mem[i] + 63) & ~63u);
+        /* v18: 512 B spare in front, so zero-copy can put the VIDF header
+         * right before the first row and write header+rows in one go */
+        rp_rd_buf[i] = (uint32_t)UNCACHEABLE((((uint32_t)rp_rd_mem[i] + 63) & ~63u) + RP_ZC_HDR);
     }
     /* drop any stale dirty cache lines once, before Canon's DMA writes here;
      * afterwards we only read these buffers, so per-frame clean+inv is safe */
