@@ -967,11 +967,18 @@ static void rp_trail(const char *fmt, ...)
     FIO_CloseFile(t);
 }
 
+/* v20: card write size per FIO_WriteFile call. Every recorder write was cut
+ * into 1 MB pieces (a leftover from the DNG dump), so "bigger frames" never
+ * meant bigger card writes: probe17-19 got 46-55 MB/s for 0.9 MB and 4 MB
+ * frames alike. 0 = 1 MB (proven), 1 = 4 MB, 2 = 16 MB. */
+CONFIG_INT("m50.raw.wsize", rp_wsize, 0);
+static int rp_wchunk(void) { return rp_wsize == 2 ? 16 * RP_CHUNK_1M : rp_wsize == 1 ? 4 * RP_CHUNK_1M : RP_CHUNK_1M; }
 static int rp_write_chunked(FILE *f, void *buf, int size)
 {
-    for (int pos = 0; pos < size; pos += RP_CHUNK_1M)
+    int ck = rp_wchunk();
+    for (int pos = 0; pos < size; pos += ck)
     {
-        int n = MIN(RP_CHUNK_1M, size - pos);
+        int n = MIN(ck, size - pos);
         if (FIO_WriteFile(f, buf + pos, n) != n) return pos;
     }
     return size;
@@ -983,8 +990,10 @@ static uint32_t rp_stack_free_self(void);
 static uint32_t rp_rd_buf[RP_RD_MAXBUF];    /* (defined with the redirect code below) */
 static int rp_rd_n;
 static int rp_rec_zc_run;               /* v17: zero-copy active in this run */
+static void *rp_ring_block;             /* v20: one block holding all slots (contiguous), or 0 */
 static volatile uint8_t rp_zc_q[8];     /* v18: redirect buffer index per queued frame (by slot) */
 static uint32_t rp_zc_off;              /* byte offset of the first written row */
+static int rp_rec_batches;
 static void rp_rec_writer(void *unused)
 {
     while (1)
@@ -1012,7 +1021,29 @@ static void rp_rec_writer(void *unused)
             n = rp_write_chunked(rp_rec_file, d, v->blockSize);
         }
         else
-            n = rp_write_chunked(rp_rec_file, v, v->blockSize);
+        {
+            /* v20: with a contiguous ring, write as many queued frames as fit in
+             * one write-size chunk (not across the ring end) in one call */
+            int k = 1;
+            if (rp_ring_block)
+            {
+                int avail = rp_rec_head - rp_rec_tail;
+                int room = rp_rec_nslots - i;
+                int fit = MAX(1, rp_wchunk() / (int)v->blockSize);
+                k = MIN(MIN(avail, room), fit);
+                if (k < 1) k = 1;
+            }
+            int bytes = k * (int)v->blockSize;
+            n = rp_write_chunked(rp_rec_file, v, bytes);
+            if (n == bytes && k > 1)
+            {
+                rp_rec_write_ms += get_ms_clock() - t0;
+                rp_rec_written_bytes += n;
+                rp_rec_tail += k;
+                rp_rec_batches++;
+                continue;
+            }
+        }
         rp_rec_write_ms += get_ms_clock() - t0;
         if (n != (int)v->blockSize)
         {
@@ -1221,6 +1252,15 @@ static int rp_rd_start(FILE *f, struct rp_geom *g)
 {
     rp_rd_active = 0; rp_rd_addr = 0;
     uint32_t bytes = g->pitch * g->h + 4096;
+    /* v20: Canon's 4K movie mode may hand us a much larger raw frame; 3-5
+     * full copies of it could exhaust memory (87 MB crashed before). Log the
+     * geometry and refuse instead of trying. */
+    if (bytes * rp_rd_n > 28u * 1024 * 1024)
+    {
+        rp_trail("redirect: frame %dx%d pitch %d = %d KB x %d buffers too big, skipped", g->w, g->h, g->pitch, bytes / 1024, rp_rd_n);
+        if (f) my_fprintf(f, "redirect: skipped, frame %dx%d (%d KB) x %d buffers > 28 MB\n", g->w, g->h, bytes / 1024, rp_rd_n);
+        return 0;
+    }
     for (int i = 0; i < rp_rd_n; i++)
     {
         rp_rd_mem[i] = fio_malloc(bytes + 64 + RP_ZC_HDR);
@@ -1454,9 +1494,16 @@ static void rp_rec_test(void)
     if (zc) want = RP_ZC_NBUF;                  /* one header slot per redirect buffer */
     rp_trail("crop %dx%d at %d,%d, %d bit, skip %d, %d B/frame, budget %d MB, alloc %d x %d B",
              cw, ch, cx, cy, bits, skip, fbytes, rp_rec_budget_tab[rp_rec_budget], want, rp_rec_slot_bytes);
+    rp_ring_block = 0;
+    rp_rec_batches = 0;
+    if (!zc && rp_wsize > 0)
+    {
+        rp_ring_block = fio_malloc(want * rp_rec_slot_bytes);
+        rp_trail("contiguous ring %d x %d B -> %08X", want, rp_rec_slot_bytes, rp_ring_block);
+    }
     for (nslots = 0; nslots < want; nslots++)
     {
-        rp_rec_slot[nslots] = fio_malloc(rp_rec_slot_bytes);
+        rp_rec_slot[nslots] = rp_ring_block ? rp_ring_block + nslots * rp_rec_slot_bytes : fio_malloc(rp_rec_slot_bytes);
         rp_trail("slot %d -> %08X", nslots, rp_rec_slot[nslots]);
         if (!rp_rec_slot[nslots]) break;
         if (zc) memset(rp_rec_slot[nslots], 0, RP_ZC_HDR);
@@ -1910,6 +1957,8 @@ static void rp_rec_test(void)
     my_fprintf(f, "rec: wrote %d frames (%d B) in %d ms of writing = %d KB/s, total %d ms, writer %s%s\n",
                rp_rec_tail, rp_rec_written_bytes, rp_rec_write_ms, wkbs, t_total,
                rp_rec_wr_done ? "done" : "STUCK", rp_rec_wr_err ? " WRITE ERROR" : "");
+    my_fprintf(f, "rec: write size %d KB per call, ring %s, %d multi-frame writes\n",
+               rp_wchunk() / 1024, rp_ring_block ? "contiguous" : "separate slots", rp_rec_batches);
     NotifyBox(10000, "REC: %d/%d frames, %d missed, %d.%02d fps, card %d KB/s%s%s",
               captured, nframes, missed,
               fps100 / 100, fps100 % 100,
@@ -1945,34 +1994,52 @@ out:
     rp_lv_raw_stop(f);
     /* only free the ring once the writer is surely gone */
     if (rp_rec_wr_done)
-        for (int i = 0; i < nslots; i++) if (rp_rec_slot[i]) { fio_free(rp_rec_slot[i]); rp_rec_slot[i] = 0; }
+    {
+        if (rp_ring_block) { fio_free(rp_ring_block); rp_ring_block = 0; for (int i = 0; i < nslots; i++) rp_rec_slot[i] = 0; }
+        else for (int i = 0; i < nslots; i++) if (rp_rec_slot[i]) { fio_free(rp_rec_slot[i]); rp_rec_slot[i] = 0; }
+    }
     if (f) FIO_CloseFile(f);
     rp_log_stacks("end");
     rp_trail("=== REC test end");
     rp_busy = 0;
 }
 
-/* card write benchmark: 16 x 1 MB from a fio_malloc buffer, then delete */
+/* card write benchmark (v20): 32 MB each with 1, 4 and 16 MB per write call,
+ * from one fio_malloc buffer (16 MB, or 4 MB if that fails), then delete */
 static void rp_card_speed(void)
 {
     if (rp_busy) return;
     rp_busy = 1;
     rp_trail("=== card speed test");
-    void *b = fio_malloc(RP_CHUNK_1M);
-    FILE *t = 0;
-    int ok = 0, t0 = 0, t1 = 0;
+    int bsz = 16 * RP_CHUNK_1M;
+    void *b = fio_malloc(bsz);
+    if (!b) { bsz = 4 * RP_CHUNK_1M; b = fio_malloc(bsz); }
+    char res[96]; int rn = 0; res[0] = 0;
     if (!b) { rp_trail("no memory"); goto out; }
-    memset(b, 0x5A, RP_CHUNK_1M);
-    t = FIO_CreateFile("ML/LOGS/SPEED.TMP");
-    if (!t) { rp_trail("create failed"); goto out; }
-    t0 = get_ms_clock();
-    for (ok = 0; ok < 16; ok++)
-        if (FIO_WriteFile(t, b, RP_CHUNK_1M) != RP_CHUNK_1M) break;
-    FIO_CloseFile(t);
-    t1 = get_ms_clock();
-    FIO_RemoveFile("ML/LOGS/SPEED.TMP");
-    rp_trail("card write: %d MB in %d ms = %d KB/s", ok, t1 - t0, (t1 > t0) ? ok * 1024 * 1000 / (t1 - t0) : 0);
-    NotifyBox(5000, "Card: %d KB/s", (t1 > t0) ? ok * 1024 * 1000 / (t1 - t0) : 0);
+    memset(b, 0x5A, bsz);
+    static const int sizes[] = { 1, 4, 16 };
+    for (int si = 0; si < 3; si++)
+    {
+        int ck = sizes[si] * RP_CHUNK_1M;
+        if (ck > bsz) { rp_trail("card write %d MB calls: skipped (buffer %d MB)", sizes[si], bsz >> 20); continue; }
+        FILE *t = FIO_CreateFile("ML/LOGS/SPEED.TMP");
+        if (!t) { rp_trail("create failed"); break; }
+        int done = 0, t0 = get_ms_clock();
+        while (done < 32 * RP_CHUNK_1M)
+        {
+            if (FIO_WriteFile(t, b, ck) != ck) break;
+            done += ck;
+        }
+        FIO_CloseFile(t);
+        int t1 = get_ms_clock();
+        FIO_RemoveFile("ML/LOGS/SPEED.TMP");
+        int kbs = (t1 > t0) ? (int)((int64_t)done / 1024 * 1000 / (t1 - t0)) : 0;
+        rp_trail("card write: %d MB in %d MB calls, %d ms = %d KB/s", done >> 20, sizes[si], t1 - t0, kbs);
+        FILE *f = FIO_CreateFileOrAppend(RP_LOG);
+        if (f) { my_fprintf(f, "card speed: %d MB in %d MB calls, %d ms = %d KB/s\n", done >> 20, sizes[si], t1 - t0, kbs); FIO_CloseFile(f); }
+        rn += snprintf(res + rn, sizeof(res) - rn, "%dM:%d ", sizes[si], kbs / 1024);
+    }
+    NotifyBox(8000, "Card MB/s by write size: %s", res);
 out:
     if (b) fio_free(b);
     rp_busy = 0;
@@ -2098,6 +2165,14 @@ static struct menu_entry rv_menu[] = {
                 .help2  = "Height from Resolution. Frame rate setting applies (Full = max).",
             },
             {
+                .name   = "Card write size (exp.)",
+                .priv   = &rp_wsize,
+                .max    = 2,
+                .choices = CHOICES("1 MB (proven)", "4 MB", "16 MB"),
+                .help   = "Bytes per card write call. Bigger may be faster; test with",
+                .help2  = "Debug > M50 RAW probe > card speed test. Normal path batches frames.",
+            },
+            {
                 .name   = "SET starts recording",
                 .priv   = &rv_setkey,
                 .max    = 1,
@@ -2164,7 +2239,8 @@ static struct menu_entry rp_menu[] = {
                 .priv   = rp_card_speed,
                 .select = run_in_separate_task,
                 .icon_type = IT_ACTION,
-                .help   = "Writes 16 MB to ML/LOGS, logs MB/s to RECTRAIL.LOG.",
+                .help   = "Writes 32 MB x3 (1/4/16 MB per call) to ML/LOGS, then deletes it.",
+                .help2  = "MB/s per write size on screen and in RAWPRB.LOG.",
             },
             {
                 .name   = "Also enable LV raw stream",

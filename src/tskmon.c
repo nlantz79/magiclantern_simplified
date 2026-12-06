@@ -204,7 +204,11 @@ static void tskmon_stack_checker(struct task *next_task)
         /* probe15: Canon's own small-stack tasks sit just above the 256 B
          * threshold (RTCMgr 280 of 512, DOSDriver 292 of 768) and dip below it
          * now and then; our tasks had 15-30 KB free. Warn only below 128. */
-        if ((streq(task_name, "RTCMgr") || streq(task_name, "DOSDriver")) && free > 128)
+        /* v20: HeartBeat0 is Canon's too (name is in the M50 ROM; ML creates
+         * no such task), ~512 B stack: Nick saw "free 244 used 286". The M6II
+         * port already exempts it (264 of 512 used, 248 free). */
+        if ((streq(task_name, "RTCMgr") || streq(task_name, "DOSDriver") ||
+             streq(task_name, "HeartBeat0")) && free > 128)
             return;
         #endif
 
