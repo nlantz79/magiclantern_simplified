@@ -2445,6 +2445,104 @@ static void cx_log(const char *fmt, ...)
 /* CPU view of an encoder-side address: low 30 bits through the uncached RAM alias */
 static inline uint32_t cx_cpu(uint32_t a) { return (a & 0x3FFFFFFF) | 0x40000000; }
 
+
+/* ---- v22: why v21 timed out, and how the output memory is supplied -------------------
+ * Found by reading the M50 ROM (addresses only, nothing copied):
+ *   algsmgr's task (algsmgrStartEncode E024BBA4) needs encoder output memory. If the manager holds
+ *   no buffers (mgr+0xEC + mgr+0xF0 == 0) it asks Canon's shoot-resource manager (RscMgr, message
+ *   0x47, E0571970) and sleeps until the answer arrives through its CBR _algsmgrAllocateResourceComplete
+ *   (E024B756). The answer is a 0x248-byte table: lower[36] +0x00, upper[36] +0x90, size[36] +0x120,
+ *   flags[36] +0x1B0, count +0x240, count +0x244; the CBR copies it to mgr+0x154 (so count lands at
+ *   mgr+0x394/+0x398 = the "EncBufNum" the probe logged as 0/0). Canon's handler (E051F08E) fills the
+ *   table from fixed shoot-memory areas depending on the camera state (mgr RscMgr +0x150); in
+ *   LiveView movie mode it sends count 0, algsmgr has no buffers and the encode waits forever.
+ *   Each entry is two uncached-alias RAM regions of equal size (lower, upper; Canon's own: ~42.7 MB each).
+ * Fix: while the test runs, hook the CBR (first 8 bytes, same patch method as the hw pack hook) and,
+ * only if the table arrives empty, put two buffers of ours into it. Descriptor 'line': the R port and
+ * Canon's own M50 caller pass the width in PIXELS (2096), not bytes (3668): kept. */
+#define CX_A_CBR        0xE024B756u
+#define CX_OUT_BYTES    (4 * 1024 * 1024)       /* per region; one 2096x1164 14-bit frame compresses to ~1.5 MB per plane */
+static volatile uint32_t cx_inj_lo, cx_inj_hi, cx_inj_size;
+static volatile int cx_inj_armed, cx_inj_hit, cx_inj_calls;
+static volatile uint32_t cx_inj_seen_cnt = 0xFFFF, cx_inj_seen_e0[4];
+static struct patch cx_hook_patch;
+static uint8_t cx_hook_code[8];
+static int cx_hook_on;
+
+void cx_cbr_adjust(uint32_t mgr, uint32_t *tab)
+{
+    if (!tab) return;
+    cx_inj_calls++;
+    cx_inj_seen_cnt = tab[0x240 / 4];
+    cx_inj_seen_e0[0] = tab[0]; cx_inj_seen_e0[1] = tab[0x90 / 4]; cx_inj_seen_e0[2] = tab[0x120 / 4]; cx_inj_seen_e0[3] = tab[0x1B0 / 4];
+    if (!cx_inj_armed || tab[0x240 / 4] != 0) return;      /* Canon granted memory itself: leave it */
+    tab[0x000 / 4] = cx_inj_lo;
+    tab[0x090 / 4] = cx_inj_hi;
+    tab[0x120 / 4] = cx_inj_size;
+    tab[0x1B0 / 4] = 0;
+    tab[0x240 / 4] = 1;
+    tab[0x244 / 4] = 1;
+    cx_inj_hit++;
+}
+
+/* replaces the first 8 bytes of the CBR (push {r4-r6,lr}; movs r4,r0; mov r5,r1; bne E024B76C): calls the
+ * adjuster with everything saved, redoes those instructions, continues at E024B75E (eq) or E024B76C (ne) */
+void __attribute__((noinline, naked, aligned(4))) cx_cbr_hook(void)
+{
+    asm volatile(
+        "push {r0-r11, lr}\n"
+        "sub  sp, #4\n"
+        "ldr  r3, =cx_cbr_adjust\n"
+        "blx  r3\n"
+        "add  sp, #4\n"
+        "pop  {r0-r11, lr}\n"
+        "push {r4, r5, r6, lr}\n"
+        "movs r4, r0\n"
+        "mov  r5, r1\n"
+        "ldr  r3, =0xE024B76D\n"
+        "ldr  r2, =0xE024B75F\n"
+        "bne  1f\n"
+        "bx   r2\n"
+        "1:\n"
+        "bx   r3\n"
+        ".ltorg\n");
+}
+
+static int cx_hook_install(void)
+{
+    struct function_hook_patch fp = {
+        .patch_addr = CX_A_CBR,
+        .orig_content = { 0x70, 0xB5, 0x04, 0x00, 0x0D, 0x46, 0x06, 0xD1 },
+        .target_function_addr = (uint32_t)cx_cbr_hook,
+        .description = "algsmgr resource CBR",
+    };
+    memset(&cx_hook_patch, 0, sizeof(cx_hook_patch));
+    if (convert_f_patch_to_patch(&fp, &cx_hook_patch, cx_hook_code)) return -1;
+    int r = apply_patches(&cx_hook_patch, 1);
+    if (r == E_PATCH_OK) cx_hook_on = 1;
+    return r == E_PATCH_OK ? 0 : r;
+}
+
+static void cx_hook_remove(void)
+{
+    if (!cx_hook_on) return;
+    cx_inj_armed = 0;
+    unpatch_memory(CX_A_CBR);
+    cx_hook_on = 0;
+}
+
+/* what the manager holds: encoder buffer table as copied by the CBR (mgr+0x154...) */
+static void cx_tab_dump(uint32_t mgr, const char *when)
+{
+    if (!mgr) return;
+    uint32_t cnt = MEM(mgr + 0x394);
+    cx_log("  %s: mgr state: +0x150 %d, sem(+0x1C) %08X, cnt@ec/f0 %d/%d, table count %d/%d", when, MEM(mgr + 0x150), MEM(mgr + 0x1C),
+           MEM(mgr + 0xEC), MEM(mgr + 0xF0), cnt, MEM(mgr + 0x398));
+    for (uint32_t i = 0; i < cnt && i < 4; i++)
+        cx_log("    table[%d]: lower %08X upper %08X size %08X flags %08X", i, MEM(mgr + 0x154 + 4 * i), MEM(mgr + 0x1E4 + 4 * i),
+               MEM(mgr + 0x274 + 4 * i), MEM(mgr + 0x304 + 4 * i));
+}
+
 static int cx_opcode_ok(uint32_t a)      /* function starts with a Thumb push (generic shape check) */
 {
     uint16_t hw = *(volatile uint16_t *)a;
@@ -2488,6 +2586,7 @@ static int cx_check(uint32_t *mgr_out)
                MEM(mgr + CX_F_CNT0), MEM(mgr + CX_F_CNT1),
                MEM(mgr + CX_F_INIT), MEM(mgr + CX_F_INIT + 4), MEM(mgr + CX_F_INIT + 8), MEM(mgr + CX_F_INIT + 12),
                MEM(mgr + 0x394), MEM(mgr + 0x398));
+        cx_tab_dump(mgr, "check");
         if (sig == 0) { cx_log("  signature is 0"); ok = 0; }
         if (MEM(mgr + CX_F_INIT) > 1) { cx_log("  init flag %08X is not 0/1: layout differs", MEM(mgr + CX_F_INIT)); ok = 0; }
     }
@@ -2561,6 +2660,8 @@ static void cx_encode_one(void)
     FILE *f = 0;
     int raw_started = 0, rd_started = 0, leak = 0, flag_touched = 0;
     uint32_t mgr = 0;
+    void *ob_lo = 0, *ob_hi = 0;            /* v22: our own encoder output regions (never freed once algsmgr has seen them) */
+    int ob_used = 0;
     char res[64] = "not run";
 
     if (!cx_allow) { snprintf(res, sizeof(res), "switch 'CRX probe: allow encoder' ON first"); goto out; }
@@ -2578,7 +2679,7 @@ static void cx_encode_one(void)
     uint32_t w = g.w, h = g.h, pitch = g.pitch, rawbytes = pitch * h;
 
     /* never Canon's live buffer: redirect, then park Canon on buffer 1 so buffer 0 is frozen */
-    rp_rec_zc_run = 0; rp_rd_n = RP_RD_NBUF;
+    rp_rec_zc_run = 0; rp_rd_n = 2;       /* v22: frozen frame + parking buffer is all this test needs (saves 4 MB) */
     if (!rp_rd_start(f, &g)) { snprintf(res, sizeof(res), "raw redirect not confirmed, nothing encoded"); goto out; }
     rd_started = 1;
     msleep(250);
@@ -2603,6 +2704,31 @@ static void cx_encode_one(void)
     if (fl0) { msleep(100); MEM(mgr + CX_F_INIT) = 0; flag_touched = 1; cx_log("  cleared id 0 init flag (re-init with our size)"); }
     flag_touched = 1;   /* algsmgr will set it during our encode: clear it afterwards either way */
 
+    /* v22: output memory. Canon's resource manager sends an empty table in LiveView movie mode (see above),
+     * so two regions of ours go into the table if (and only if) it arrives empty. */
+    cx_tab_dump(mgr, "before");
+    ob_lo = fio_malloc(CX_OUT_BYTES + 4096);
+    ob_hi = fio_malloc(CX_OUT_BYTES + 4096);
+    if (!ob_lo || !ob_hi)
+    {
+        cx_log("output regions: alloc failed (%08X %08X)", (uint32_t)ob_lo, (uint32_t)ob_hi);
+        if (ob_lo) fio_free(ob_lo);
+        if (ob_hi) fio_free(ob_hi);
+        ob_lo = ob_hi = 0;
+        snprintf(res, sizeof(res), "no memory for encoder output regions");
+        goto out;
+    }
+    uint32_t olo = ((uint32_t)UNCACHEABLE(ob_lo) + 4095) & ~4095u, ohi = ((uint32_t)UNCACHEABLE(ob_hi) + 4095) & ~4095u;
+    memset((void *)olo, 0, CX_OUT_BYTES);
+    memset((void *)ohi, 0, CX_OUT_BYTES);
+    cx_inj_lo = olo; cx_inj_hi = ohi; cx_inj_size = CX_OUT_BYTES;
+    cx_inj_hit = cx_inj_calls = 0; cx_inj_seen_cnt = 0xFFFF;
+    int hr = cx_hook_install();
+    cx_log("output regions: lower %08X upper %08X size %08X (zeroed); CBR hook %s (%d)", olo, ohi, CX_OUT_BYTES, hr ? "FAILED" : "installed", hr);
+    if (hr) { snprintf(res, sizeof(res), "CBR hook not installed (%d), encoder NOT called", hr); goto out; }
+    cx_inj_armed = 1;
+    ob_used = 1;
+
     cx_sem = create_named_semaphore("crx_probe", 0);    /* fresh each run (a late callback of a timed-out run can't leak in) */
     cx_cb_n = 0; cx_cb_a1 = cx_cb_a2 = 0;
     uint32_t desc[11] = { 0, w, h, 0, 0, 14, rp_rd_val(0), w, 0, 0, 0 };   /* type 0 = lossless CR3, 14-bit */
@@ -2613,6 +2739,9 @@ static void cx_encode_one(void)
     if (rc & 1) { snprintf(res, sizeof(res), "StartEncode failed %d", rc); goto out; }
     int to = take_semaphore(cx_sem, 8000);
     uint32_t enc_ms = get_ms_clock() - te;
+    cx_log("resource CBR: called %d times, table count seen %d (first entry %08X %08X %08X %08X), our table used %d times",
+           cx_inj_calls, cx_inj_seen_cnt, cx_inj_seen_e0[0], cx_inj_seen_e0[1], cx_inj_seen_e0[2], cx_inj_seen_e0[3], cx_inj_hit);
+    cx_tab_dump(mgr, "after");
     cx_log("after encode: cb count %d ctx %X a1 %08X a2 %08X, flag %d, counters %d/%d, %d ms%s",
            cx_cb_n, cx_cb_ctx, cx_cb_a1, cx_cb_a2, MEM(mgr + CX_F_INIT), MEM(mgr + CX_F_CNT0), MEM(mgr + CX_F_CNT1),
            enc_ms, to ? " TIMEOUT" : "");
@@ -2634,6 +2763,23 @@ static void cx_encode_one(void)
     int r2 = CX_RING(hd, &n, &ea, &es);
     cx_log("GetMainHeader %d: addr %08X size %d | GetRingList %d: %d entries, tables %08X %08X", r1, ha, hs, r2, n, (uint32_t)ea, (uint32_t)es);
     uint32_t total = 0;
+    if (ob_used)
+    {   /* where did the compressed bytes land? last non-zero 4 KB block in each region (read through the CPU alias) */
+        for (int k = 0; k < 2; k++)
+        {
+            const uint8_t *r = (const uint8_t *)(k ? cx_inj_hi : cx_inj_lo);
+            int last = -1;
+            for (int b = CX_OUT_BYTES / 4096 - 1; b >= 0 && last < 0; b--)
+                for (int i = 0; i < 4096; i += 4) if (*(const uint32_t *)(r + b * 4096 + i)) { last = b; break; }
+            cx_log("output region %s: data up to ~%d KB, first words %08X %08X", k ? "upper" : "lower", (last + 1) * 4,
+                   *(const uint32_t *)r, *(const uint32_t *)(r + 4));
+            if (last >= 0)
+            {   /* keep what the encoder wrote, whatever the ring list says (for the PC checker) */
+                FILE *rf = FIO_CreateFile(k ? "ML/LOGS/CRXHI.BIN" : "ML/LOGS/CRXLO.BIN");
+                if (rf) { FIO_WriteFile(rf, (void *)r, (last + 1) * 4096); FIO_CloseFile(rf); }
+            }
+        }
+    }
     if (!r1 && !r2 && n && n <= 64 && hs && hs <= 4096 && rp_valid_ram_ptr((uint32_t)ea) && rp_valid_ram_ptr((uint32_t)es))
     {
         int bad = 0;
@@ -2664,7 +2810,12 @@ static void cx_encode_one(void)
                 FIO_WriteFile(o, (void *)cx_cpu(ha), hs);
                 for (uint32_t i = 0; i < n && wr_ok; i++) if (es[i])
                 {
-                    int wr = FIO_WriteFile(o, (void *)ea[i], es[i]);    /* as Canon's own stills code: address unchanged */
+                    /* v22: entries inside our own regions are read through the CPU alias, others as Canon's stills code does */
+                    uint32_t ec = cx_cpu(ea[i]);
+                    int ours = ob_used && ((ec >= cx_inj_lo && ec + es[i] <= cx_inj_lo + CX_OUT_BYTES) ||
+                                           (ec >= cx_inj_hi && ec + es[i] <= cx_inj_hi + CX_OUT_BYTES));
+                    int wr = FIO_WriteFile(o, ours ? (void *)ec : (void *)ea[i], es[i]);
+                    if (!ours) cx_log("  entry %d is not inside our regions (%08X): written by raw address", i, ea[i]);
                     cx_log("  wrote entry %d: %d of %d", i, wr, es[i]);
                     if (wr != (int)es[i]) wr_ok = 0;
                 }
@@ -2682,7 +2833,7 @@ static void cx_encode_one(void)
             uint32_t bpp100 = (uint32_t)((uint64_t)(total + hs) * 800 / (w * h));
             cx_log("saved: compressed %d B (%d.%02d bits/px) vs raw %d B; frame unchanged after encode: %s; entries written %s",
                    total + hs, bpp100 / 100, bpp100 % 100, rawbytes, s4 == s1 ? "yes" : "NO", wr_ok ? "ok" : "SHORT");
-            snprintf(res, sizeof(res), "OK %d ms, %d.%02d bpp%s", enc_ms, bpp100 / 100, bpp100 % 100, wr_ok ? "" : " (short write)");
+            snprintf(res, sizeof(res), "OK %d ms, %d.%02d bpp%s - restart the camera", enc_ms, bpp100 / 100, bpp100 % 100, wr_ok ? "" : " (short write)");
         }
     }
     else snprintf(res, sizeof(res), "no usable data (hdr %d ring %d n %d)", r1, r2, n);
@@ -2697,6 +2848,9 @@ static void cx_encode_one(void)
     }
 
 out:
+    cx_hook_remove();
+    if (!ob_used && ob_lo) { fio_free(ob_lo); fio_free(ob_hi); }      /* never shown to algsmgr */
+    if (ob_used) cx_log("encoder output regions %08X / %08X kept allocated on purpose (algsmgr has them in its list): restart the camera before taking photos", cx_inj_lo, cx_inj_hi);
     if (flag_touched && mgr)
     {
         msleep(100);
