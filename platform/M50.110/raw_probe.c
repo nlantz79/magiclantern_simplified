@@ -2191,6 +2191,355 @@ static struct menu_entry rv_menu[] = {
     },
 };
 
+/* ==================================================================================
+ * v21: Canon CRX (CR3 lossless) encoder probe, DIGIC 8 / M50 fw 1.1.0
+ *
+ * Canon's own raw encoder lives in "algsmgr" (AlgsMgr.c). The EOS R port records
+ * lossless raw with the same public API. Addresses below were mapped on the M50
+ * ROM by structure (same call graph, argument layout and string names as the R
+ * port); see platform/M50.110/CRX_NOTES.md. Nothing is copied from ROM.
+ *
+ *   ALGSMGR_StartEncode(desc, 1, cb, ctx)          E0795850
+ *   ALGSMGR_GetRingList(h, &n, &addrs, &sizes)     E0795CA8
+ *   ALGSMGR_GetMainHeader(h, &addr, &size)         E0795CF0
+ *   ALGSMGR_FreeEncBuffer(h, 0, 0)                 E0795D2E
+ *   ALGSMGR_FreeAllEncBuffer()                     E0795D9E (never called here)
+ *   manager object: pointer at RAM 0x5A20 (pAlgsMgrData), encoder-id configured flag
+ *   at mgr+0x108+4*id (id 0 = descriptor type 0 = Canon's lossless CR3 profile)
+ *
+ * Two menu actions (both OFF/inert until used, "allow" switch is NOT saved):
+ *   - CRX candidates (read-only): checks the ROM names/prologues and the manager
+ *     object, calls nothing in Canon code.
+ *   - CRX encode ONE frame: needs the allow switch. Redirects Canon's raw buffer
+ *     into our buffers, parks Canon on a second buffer, so the first one holds a
+ *     frozen frame nobody writes; encodes THAT frame once, saves the compressed
+ *     data and the raw frame to ML/LOGS, frees the encoder buffers.
+ * Log: ML/LOGS/CRXPRB.LOG (one open/append/close per line, survives a hang).
+ * Risk: if Canon's resource manager never grants the encoder's output memory,
+ * algsmgr's task waits forever. We time out after 8 s, log it and say restart.
+ * ================================================================================== */
+#define CX_LOG        "ML/LOGS/CRXPRB.LOG"
+#define CX_ENC_FILE   "ML/LOGS/CRXENC.BIN"
+#define CX_RAW_FILE   "ML/LOGS/CRXRAW.BIN"
+#define CX_MGR_PTR    0x5A20u
+#define CX_A_INIT     0xE07956A8u
+#define CX_A_START    0xE0795850u
+#define CX_A_RING     0xE0795CA8u
+#define CX_A_HDR      0xE0795CF0u
+#define CX_A_FREE     0xE0795D2Eu
+#define CX_A_FREEALL  0xE0795D9Eu
+#define CX_F_INIT     0x108         /* mgr+0x108+4*id: encoder id already configured */
+#define CX_F_CNT0     0xEC          /* mgr+0xEC/0xF0: buffer counters (R port: +0x108/+0x10C) */
+#define CX_F_CNT1     0xF0
+
+typedef int (*cx_start_t)(uint32_t *desc, uint32_t n, void (*cb)(void *, uint32_t, uint32_t), void *ctx);
+typedef int (*cx_ring_t)(uint32_t h, uint32_t *n, uint32_t **addrs, uint32_t **sizes);
+typedef int (*cx_hdr_t)(uint32_t h, uint32_t *addr, uint32_t *size);
+typedef int (*cx_free_t)(uint32_t h, int a, int b);
+#define CX_START ((cx_start_t)(CX_A_START | 1))
+#define CX_RING  ((cx_ring_t) (CX_A_RING  | 1))
+#define CX_HDR   ((cx_hdr_t)  (CX_A_HDR   | 1))
+#define CX_FREE  ((cx_free_t) (CX_A_FREE  | 1))
+
+static int cx_allow = 0;                 /* NOT persisted: must be switched on after every boot */
+static struct semaphore *cx_sem;
+static volatile uint32_t cx_cb_ctx, cx_cb_a1, cx_cb_a2;
+static volatile uint64_t cx_cb_us;
+static volatile int cx_cb_n;
+
+static void cx_log(const char *fmt, ...)
+{
+    char buf[320];
+    int n = snprintf(buf, sizeof(buf), "%7d ", get_ms_clock());
+    va_list ap; va_start(ap, fmt);
+    n += vsnprintf(buf + n, sizeof(buf) - n - 2, fmt, ap);
+    va_end(ap);
+    if (n > (int)sizeof(buf) - 2) n = sizeof(buf) - 2;
+    buf[n++] = '\n';
+    FILE *f = FIO_CreateFileOrAppend(CX_LOG);
+    if (f) { FIO_WriteFile(f, buf, n); FIO_CloseFile(f); }
+}
+
+/* CPU view of an encoder-side address: low 30 bits through the uncached RAM alias */
+static inline uint32_t cx_cpu(uint32_t a) { return (a & 0x3FFFFFFF) | 0x40000000; }
+
+static int cx_opcode_ok(uint32_t a)      /* function starts with a Thumb push (generic shape check) */
+{
+    uint16_t hw = *(volatile uint16_t *)a;
+    return (hw & 0xFE00) == 0xB400 || hw == 0xE92D;
+}
+
+static int cx_name_ok(uint32_t a, const char *name)
+{
+    return strncmp((const char *)a, name, strlen(name)) == 0;
+}
+
+/* returns 1 when every static check passes; logs each one */
+static int cx_check(uint32_t *mgr_out)
+{
+    static const struct { uint32_t fn, str; const char *name; } t[] = {
+        { CX_A_INIT,    0xE0795A5C, "ALGSMGR_Initialize" },
+        { CX_A_START,   0xE0795B08, "ALGSMGR_StartEncode" },
+        { CX_A_RING,    0xE0796010, "algsGetRingList" },
+        { CX_A_HDR,     0xE0796010, "algsGetRingList" },
+        { CX_A_FREE,    0xE079602C, "ALGSMGR_FreeEncBuffer" },
+        { CX_A_FREEALL, 0xE0796070, "ALGSMGR_FreeAllEncBuffer" },
+    };
+    static const char *fnname[] = { "ALGSMGR_Initialize", "ALGSMGR_StartEncode", "ALGSMGR_GetRingList",
+                                    "ALGSMGR_GetMainHeader", "ALGSMGR_FreeEncBuffer", "ALGSMGR_FreeAllEncBuffer" };
+    int ok = 1;
+    for (int i = 0; i < 6; i++)
+    {
+        int n = cx_name_ok(t[i].str, t[i].name), o = cx_opcode_ok(t[i].fn);
+        cx_log("  %-24s %08X  push-prologue %s, name string @%08X %s", fnname[i], t[i].fn,
+               o ? "yes" : "NO", t[i].str, n ? "matches" : "MISMATCH");
+        if (!n || !o) ok = 0;
+    }
+    uint32_t mgr = MEM(CX_MGR_PTR);
+    cx_log("  manager pointer @%X = %08X", CX_MGR_PTR, mgr);
+    if (!rp_valid_ram_ptr(mgr)) { cx_log("  manager pointer not a RAM pointer: algsmgr not initialised?"); ok = 0; mgr = 0; }
+    else
+    {
+        uint32_t sig = MEM(mgr);
+        cx_log("  mgr: sig %08X q %08X +c %08X log-id %02X flags@a8 %02X cnt@ec/f0 %d/%d init-flags@108 %d %d %d %d EncBufNum@394/398 %d/%d",
+               sig, MEM(mgr + 4), MEM(mgr + 0xC), MEM(mgr + 0x14) & 0xFF, MEM(mgr + 0xA8) & 0xFF,
+               MEM(mgr + CX_F_CNT0), MEM(mgr + CX_F_CNT1),
+               MEM(mgr + CX_F_INIT), MEM(mgr + CX_F_INIT + 4), MEM(mgr + CX_F_INIT + 8), MEM(mgr + CX_F_INIT + 12),
+               MEM(mgr + 0x394), MEM(mgr + 0x398));
+        if (sig == 0) { cx_log("  signature is 0"); ok = 0; }
+        if (MEM(mgr + CX_F_INIT) > 1) { cx_log("  init flag %08X is not 0/1: layout differs", MEM(mgr + CX_F_INIT)); ok = 0; }
+    }
+    if (mgr_out) *mgr_out = mgr;
+    return ok;
+}
+
+static void cx_candidates(void)
+{
+    if (rp_busy) return;
+    rp_busy = 1;
+    cx_log("==== v21 CRX candidates (read-only), build %s, lv=%d movie=%d", build_version, lv, is_movie_mode());
+    uint32_t mgr = 0;
+    int ok = cx_check(&mgr);
+    for (int id = 0; id < TSKMON_MAX_TASKS; id++)
+    {
+        const char *nm = get_task_name_from_id(id);
+        if (nm && (strstr(nm, "lgs") || strstr(nm, "Algs") || strstr(nm, "Enc") || strstr(nm, "Crx") || strstr(nm, "CRX")))
+            cx_log("  task [%d] %s", id, nm);
+    }
+    cx_log("verdict: %s", ok ? "all static checks pass (encoder call would be allowed with the allow switch)"
+                              : "NOT confirmed: encoder will not be called");
+    NotifyBox(5000, "CRX candidates: %s (CRXPRB.LOG)", ok ? "OK" : "NOT confirmed");
+    rp_busy = 0;
+}
+
+/* algsmgr task calls this when the encode is done: cb(ctx, handle-or-array, size/err) */
+static void cx_cb(void *ctx, uint32_t a1, uint32_t a2)
+{
+    cx_cb_ctx = (uint32_t)ctx; cx_cb_a1 = a1; cx_cb_a2 = a2;
+    cx_cb_us = get_us_clock();
+    cx_cb_n++;
+    if (cx_sem) give_semaphore(cx_sem);
+}
+
+/* the callback argument is either the handle or an array holding it: accept whichever carries
+ * the manager's signature in its first word (the same check GetRingList does) */
+static uint32_t cx_handle_from(uint32_t a, uint32_t sig)
+{
+    if (a < 0x1000 || !rp_valid_ram_ptr(a)) return 0;
+    if (MEM(a) == sig) return a;
+    uint32_t p = MEM(a);
+    if (rp_valid_ram_ptr(p) && MEM(p) == sig) return p;
+    return 0;
+}
+
+static uint32_t cx_sum(uint32_t base, uint32_t pitch, uint32_t h)
+{
+    uint32_t s = 0;
+    for (int k = 1; k <= 3; k++)
+    {
+        uint32_t row = base + (h * k / 4) * pitch;
+        for (int i = 0; i < 256; i++) s = s * 31 + MEM(row + i * 4);
+    }
+    return s;
+}
+
+struct cx_fhdr      /* same layout as the EOS R port's CRXTEST.BIN header, pack[] unused here */
+{
+    char magic[4];                          /* "CRX1" */
+    uint32_t hdr_size, w, h, bpp, pitch, pack[5], addr, frozen, enc_ms, main_hdr_size, n_entries;
+    uint32_t entry_size[64];
+};
+
+static void cx_encode_one(void)
+{
+    if (rp_busy) return;
+    rp_busy = 1;
+    uint32_t t0 = get_ms_clock();
+    cx_log("==== v21 CRX encode ONE frame, build %s, lv=%d movie=%d allow=%d", build_version, lv, is_movie_mode(), cx_allow);
+    FILE *f = 0;
+    int raw_started = 0, rd_started = 0, leak = 0, flag_touched = 0;
+    uint32_t mgr = 0;
+    char res[64] = "not run";
+
+    if (!cx_allow) { snprintf(res, sizeof(res), "switch 'CRX probe: allow encoder' ON first"); goto out; }
+    if (RECORDING) { snprintf(res, sizeof(res), "stop recording first"); goto out; }
+    if (!cx_check(&mgr)) { snprintf(res, sizeof(res), "candidates not confirmed, encoder NOT called"); goto out; }
+    if (!rp_need_lv()) { snprintf(res, sizeof(res), "enter LiveView first"); goto out; }
+
+    f = rp_open_log();
+    {   int was = rp_enable_lv_raw; rp_enable_lv_raw = 1; rp_lv_raw_start(f); rp_enable_lv_raw = was; raw_started = 1; }
+
+    struct rp_geom g; rp_get_geom(&g);
+    cx_log("geometry %dx%d buf %08X pitch %d valid %d", g.w, g.h, g.buf, g.pitch, g.valid);
+    if (!g.valid || g.w > 4095 || (g.w & 7) || (g.h & 1) || g.pitch != g.w * 14 / 8)
+    { snprintf(res, sizeof(res), "geometry %dx%d not allowed in this probe", g.w, g.h); goto out; }
+    uint32_t w = g.w, h = g.h, pitch = g.pitch, rawbytes = pitch * h;
+
+    /* never Canon's live buffer: redirect, then park Canon on buffer 1 so buffer 0 is frozen */
+    rp_rec_zc_run = 0; rp_rd_n = RP_RD_NBUF;
+    if (!rp_rd_start(f, &g)) { snprintf(res, sizeof(res), "raw redirect not confirmed, nothing encoded"); goto out; }
+    rd_started = 1;
+    msleep(250);
+    if (!rp_rd_switch(1)) { snprintf(res, sizeof(res), "could not park Canon on buffer 1"); goto out; }
+    msleep(200);
+    uint32_t b0 = rp_rd_buf[0], b1 = rp_rd_buf[1];
+    uint32_t s1 = cx_sum(b0, pitch, h); msleep(100);
+    uint32_t s2 = cx_sum(b0, pitch, h); msleep(100);
+    uint32_t s3 = cx_sum(b0, pitch, h);
+    uint32_t l1 = cx_sum(b1, pitch, h); msleep(100);
+    uint32_t l2 = cx_sum(b1, pitch, h);
+    int frozen = s1 == s2 && s2 == s3;
+    cx_log("frozen buffer %08X sums %08X %08X %08X -> %s | live buffer %08X sums %08X %08X (%s)", b0, s1, s2, s3,
+           frozen ? "FROZEN" : "still changing", b1, l1, l2, l1 == l2 ? "static?" : "changing");
+    cx_log("frozen frame first words %08X %08X %08X %08X", MEM(b0), MEM(b0 + 4), MEM(b0 + 8), MEM(b0 + 12));
+    if (!frozen || s1 == 0) { snprintf(res, sizeof(res), "frame not frozen/empty, nothing encoded"); goto out; }
+
+    /* encoder id 0 keeps the size/depth of the first encode until its flag is cleared; if Canon already
+     * configured it (a photo was taken), clear it so ours takes effect, and always clear it afterwards */
+    uint32_t fl0 = MEM(mgr + CX_F_INIT);
+    cx_log("encoder id 0 init flag before: %d, counters %d/%d", fl0, MEM(mgr + CX_F_CNT0), MEM(mgr + CX_F_CNT1));
+    if (fl0) { msleep(100); MEM(mgr + CX_F_INIT) = 0; flag_touched = 1; cx_log("  cleared id 0 init flag (re-init with our size)"); }
+    flag_touched = 1;   /* algsmgr will set it during our encode: clear it afterwards either way */
+
+    cx_sem = create_named_semaphore("crx_probe", 0);    /* fresh each run (a late callback of a timed-out run can't leak in) */
+    cx_cb_n = 0; cx_cb_a1 = cx_cb_a2 = 0;
+    uint32_t desc[11] = { 0, w, h, 0, 0, 14, rp_rd_val(0), w, 0, 0, 0 };   /* type 0 = lossless CR3, 14-bit */
+    cx_log("StartEncode desc: type 0 %dx%d 14-bit addr %08X line %d", w, h, desc[6], w);
+    uint32_t te = get_ms_clock();
+    int rc = CX_START(desc, 1, cx_cb, (void *)0x4D35);
+    cx_log("StartEncode returned %d", rc);
+    if (rc & 1) { snprintf(res, sizeof(res), "StartEncode failed %d", rc); goto out; }
+    int to = take_semaphore(cx_sem, 8000);
+    uint32_t enc_ms = get_ms_clock() - te;
+    cx_log("after encode: cb count %d ctx %X a1 %08X a2 %08X, flag %d, counters %d/%d, %d ms%s",
+           cx_cb_n, cx_cb_ctx, cx_cb_a1, cx_cb_a2, MEM(mgr + CX_F_INIT), MEM(mgr + CX_F_CNT0), MEM(mgr + CX_F_CNT1),
+           enc_ms, to ? " TIMEOUT" : "");
+    if (to)
+    {
+        leak = 1;
+        snprintf(res, sizeof(res), "TIMEOUT 8 s - restart the camera");
+        cx_log("TIMEOUT: algsmgr may be waiting for output memory. Restart the camera before taking photos.");
+        goto out;
+    }
+    uint32_t sig = MEM(mgr);
+    uint32_t hd = cx_handle_from(cx_cb_a1, sig);
+    if (!hd) { snprintf(res, sizeof(res), "callback gave no handle (a1 %08X)", cx_cb_a1); leak = 1; goto out; }
+    cx_log("handle %08X: %08X %08X %08X %08X %08X %08X %08X %08X %08X", hd, MEM(hd), MEM(hd + 4), MEM(hd + 8),
+           MEM(hd + 12), MEM(hd + 16), MEM(hd + 20), MEM(hd + 24), MEM(hd + 28), MEM(hd + 32));
+
+    uint32_t ha = 0, hs = 0, n = 0, *ea = 0, *es = 0;
+    int r1 = CX_HDR(hd, &ha, &hs);
+    int r2 = CX_RING(hd, &n, &ea, &es);
+    cx_log("GetMainHeader %d: addr %08X size %d | GetRingList %d: %d entries, tables %08X %08X", r1, ha, hs, r2, n, (uint32_t)ea, (uint32_t)es);
+    uint32_t total = 0;
+    if (!r1 && !r2 && n && n <= 64 && hs && hs <= 4096 && rp_valid_ram_ptr((uint32_t)ea) && rp_valid_ram_ptr((uint32_t)es))
+    {
+        int bad = 0;
+        for (uint32_t i = 0; i < n; i++)
+        {
+            cx_log("  entry %d: addr %08X size %d%s", i, ea[i], es[i], es[i] ? "" : " (empty)");
+            if (es[i] > 16u * 1024 * 1024) bad = 1;
+            if (es[i]) cx_log("    first word via CPU alias %08X = %08X", cx_cpu(ea[i]), MEM(cx_cpu(ea[i])));
+            total += es[i];
+        }
+        cx_log("main header via CPU alias %08X: %08X %08X %08X %08X %08X %08X %08X %08X", cx_cpu(ha),
+               MEM(cx_cpu(ha)), MEM(cx_cpu(ha) + 4), MEM(cx_cpu(ha) + 8), MEM(cx_cpu(ha) + 12),
+               MEM(cx_cpu(ha) + 16), MEM(cx_cpu(ha) + 20), MEM(cx_cpu(ha) + 24), MEM(cx_cpu(ha) + 28));
+        if (bad || total > rawbytes) { cx_log("sizes implausible (total %d, raw %d): not saving", total, rawbytes); }
+        else
+        {
+            static struct cx_fhdr H;
+            memset(&H, 0, sizeof(H));
+            memcpy(H.magic, "CRX1", 4);
+            H.hdr_size = sizeof(H); H.w = w; H.h = h; H.bpp = 14; H.pitch = pitch; H.addr = desc[6];
+            H.frozen = frozen; H.enc_ms = enc_ms; H.main_hdr_size = hs; H.n_entries = n;
+            for (uint32_t i = 0; i < n; i++) H.entry_size[i] = es[i];
+            FILE *o = FIO_CreateFile(CX_ENC_FILE);
+            int wr_ok = 1;
+            if (o)
+            {
+                FIO_WriteFile(o, &H, sizeof(H));
+                FIO_WriteFile(o, (void *)cx_cpu(ha), hs);
+                for (uint32_t i = 0; i < n && wr_ok; i++) if (es[i])
+                {
+                    int wr = FIO_WriteFile(o, (void *)ea[i], es[i]);    /* as Canon's own stills code: address unchanged */
+                    cx_log("  wrote entry %d: %d of %d", i, wr, es[i]);
+                    if (wr != (int)es[i]) wr_ok = 0;
+                }
+                FIO_CloseFile(o);
+            }
+            else cx_log("cannot create %s", CX_ENC_FILE);
+            o = FIO_CreateFile(CX_RAW_FILE);
+            if (o)
+            {
+                int wr = FIO_WriteFile(o, (void *)b0, rawbytes);
+                cx_log("wrote raw frame: %d of %d", wr, rawbytes);
+                FIO_CloseFile(o);
+            }
+            uint32_t s4 = cx_sum(b0, pitch, h);
+            uint32_t bpp100 = (uint32_t)((uint64_t)(total + hs) * 800 / (w * h));
+            cx_log("saved: compressed %d B (%d.%02d bits/px) vs raw %d B; frame unchanged after encode: %s; entries written %s",
+                   total + hs, bpp100 / 100, bpp100 % 100, rawbytes, s4 == s1 ? "yes" : "NO", wr_ok ? "ok" : "SHORT");
+            snprintf(res, sizeof(res), "OK %d ms, %d.%02d bpp%s", enc_ms, bpp100 / 100, bpp100 % 100, wr_ok ? "" : " (short write)");
+        }
+    }
+    else snprintf(res, sizeof(res), "no usable data (hdr %d ring %d n %d)", r1, r2, n);
+
+    {
+        int rf = CX_FREE(hd, 0, 0);
+        cx_log("FreeEncBuffer %d", rf);
+        uint64_t tf = get_us_clock();
+        while ((MEM(mgr + CX_F_CNT0) || MEM(mgr + CX_F_CNT1)) && get_us_clock() - tf < 500000) msleep(2);
+        cx_log("counters after free %d/%d (%d us)", MEM(mgr + CX_F_CNT0), MEM(mgr + CX_F_CNT1), (int)(get_us_clock() - tf));
+        msleep(300);
+    }
+
+out:
+    if (flag_touched && mgr)
+    {
+        msleep(100);
+        if (!leak) { MEM(mgr + CX_F_INIT) = 0; cx_log("encoder id 0 config released (init flag cleared for Canon's next encode)"); }
+        else cx_log("encoder in unknown state: init flag left alone, restart the camera");
+    }
+    if (rd_started)
+    {
+        if (leak)
+        {   /* encoder may still read buffer 0: give Canon its pointer back but never free our buffers */
+            MEM(rp_rd_addr) = rp_rd_orig;
+            rp_rd_wait_dest(rp_rd_orig, 500);
+            rp_rd_active = 0;
+            for (int i = 0; i < RP_RD_MAXBUF; i++) rp_rd_mem[i] = 0;
+            cx_log("redirect restored, buffers leaked on purpose");
+        }
+        else rp_rd_stop(f);
+    }
+    if (raw_started) rp_lv_raw_stop(f);
+    if (f) FIO_CloseFile(f);
+    cx_log("done in %d ms: %s", get_ms_clock() - t0, res);
+    NotifyBox(6000, "CRX probe: %s", res);
+    rp_busy = 0;
+}
+
 static MENU_UPDATE_FUNC(rp_mp_menu_update)
 {
     MENU_SET_VALUE("SM %X S2 %X ST %X LMS %X mv %d", rp_mp_val[0][0], rp_mp_val[1][0],
@@ -2383,6 +2732,29 @@ static struct menu_entry rp_menu[] = {
                 .icon_type = IT_ACTION,
                 .help   = "Turns raw stream on and shows live raw levels of the",
                 .help2  = "centre for ~10 s. Point at bright/dark things.",
+            },
+            {
+                .name   = "CRX probe: allow encoder",
+                .priv   = &cx_allow,
+                .max    = 1,
+                .help   = "Safety switch for 'CRX encode ONE frame'. Not saved: OFF at every boot.",
+                .help2  = "Canon's CR3 lossless encoder (algsmgr), experimental.",
+            },
+            {
+                .name   = "CRX candidates (read-only)",
+                .priv   = cx_candidates,
+                .select = run_in_separate_task,
+                .icon_type = IT_ACTION,
+                .help   = "Checks the mapped algsmgr addresses and manager object. Calls nothing.",
+                .help2  = "Results in ML/LOGS/CRXPRB.LOG.",
+            },
+            {
+                .name   = "CRX encode ONE frame (exp.)",
+                .priv   = cx_encode_one,
+                .select = run_in_separate_task,
+                .icon_type = IT_ACTION,
+                .help   = "Redirect on, freeze one LV frame, compress it with Canon's encoder,",
+                .help2  = "save ML/LOGS/CRXENC.BIN + CRXRAW.BIN. Needs allow switch + LiveView.",
             },
             {
                 .name   = "Dump Canon debug log",
