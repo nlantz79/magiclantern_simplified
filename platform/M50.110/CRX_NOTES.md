@@ -118,3 +118,15 @@ counters 0/0, EncBufNum (mgr+0x394/+0x398) 0/0 before and after.
 - The log ended "not run" only because the plausibility branch ("total > raw") never set the NotifyBox string (fixed in v25).
 - Hypothesis: input was read in the wrong layout (packed 14-bit blocks read as 16-bit words). v25 saves everything and, if A
   does not compress, runs trial B with one 16-bit word per pixel.
+
+### v25 (10_CRX_v25_905566edb, probe29): trial A ran, trial B froze - and the input format is now known
+- Trial A (Canon LiveView frame as-is) ran again via our self-answer: 9 ring entries, 4,301,284 B = 14.10 bits/px, saved.
+- Trial B (one 16-bit word per pixel, copy at 7B93F000 from fio_malloc's high pool) froze the camera right after
+  StartEncode returned 0 (no further log line within the 2.5 s wait). Dropped.
+- Offline: CRXENC.BIN decoded with LibRaw's own CRX decoder (main header = the CR3 CMP1 data: v0x100, 2096x1164, 14 bit,
+  4 planes, encType 0, levels 0, mdat header 112 B). The decode equals, for 100% of pixels, the frozen frame read as a
+  plain little-endian LSB-first 14-bit bitstream with row stride = pitch (3668). So the encoder is bit-exact lossless;
+  it just reads a different packing than Canon's LiveView raw_pixblock layout (MSB-first inside 16-bit words), which is why
+  it saw noise. Real frame entropy (left-neighbour residual per Bayer plane): ~4.4-4.8 bits.
+- v26 (11_CRX_v26_lsb14_fcac7e1e2): saves the original frame, repacks it in place to LSB-first 14-bit (block-for-block,
+  14 bytes per 8 px; verified bit-exact on the probe29 frame on the PC), encodes once.
