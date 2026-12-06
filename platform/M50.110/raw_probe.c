@@ -73,6 +73,7 @@ static int rp_busy = 0;
  * LiveView behind the ML menu, so lv == 0 and every LV test refused with
  * "enter LiveView first". Close the ML menu and wait for LV to come back. */
 extern int m50_menu_dlg;
+extern int m50_movie_detect;
 static int rp_need_lv(void)
 {
     if (lv) return 1;
@@ -84,6 +85,46 @@ static int rp_need_lv(void)
 }
 static int rp_lv_raw_on = 0;
 
+/* v19: movie-mode detection. Nick's dial was on VIDEO in probe18/19 but
+ * is_movie_mode() said 0 and shooting_mode (PROP_SHOOTING_MODE_2) said 3,
+ * the same as photo M in probe17. Record the raw values of every candidate
+ * property and the last changes, so the next log shows which one moves. */
+static struct { uint32_t t, prop, v0, v1, v2; } rp_mp_log[24];
+static int rp_mp_n;
+static uint32_t rp_mp_val[6][3];
+static void rp_mp_note(int idx, unsigned prop, void *buf, unsigned len)
+{
+    uint32_t *b = buf;
+    uint32_t v0 = len >= 4 ? b[0] : (len ? *(uint8_t *)buf : 0);
+    uint32_t v1 = len >= 8 ? b[1] : 0, v2 = len >= 12 ? b[2] : 0;
+    rp_mp_val[idx][0] = v0; rp_mp_val[idx][1] = v1; rp_mp_val[idx][2] = v2;
+    int i = rp_mp_n % 24;
+    rp_mp_log[i].t = get_ms_clock(); rp_mp_log[i].prop = prop;
+    rp_mp_log[i].v0 = v0; rp_mp_log[i].v1 = v1; rp_mp_log[i].v2 = v2;
+    rp_mp_n++;
+}
+PROP_HANDLER(PROP_SHOOTING_MODE)   { rp_mp_note(0, property, buf, len); }
+PROP_HANDLER(PROP_SHOOTING_MODE_2) { rp_mp_note(1, property, buf, len); }
+PROP_HANDLER(PROP_SHOOTING_TYPE)   { rp_mp_note(2, property, buf, len); }
+PROP_HANDLER(PROP_LV_MOVIE_SELECT) { rp_mp_note(3, property, buf, len); }
+PROP_HANDLER(PROP_AE_MODE_MOVIE)   { rp_mp_note(4, property, buf, len); }
+PROP_HANDLER(PROP_VIDEO_MODE)      { rp_mp_note(5, property, buf, len); }
+
+static void rp_mp_dump(FILE *f)
+{
+    if (!f) return;
+    my_fprintf(f, "mode props: SHOOTING_MODE %X, _2 %X, SHOOTING_TYPE %X, LV_MOVIE_SELECT %X, AE_MODE_MOVIE %X, VIDEO_MODE %X %X %X\n",
+               rp_mp_val[0][0], rp_mp_val[1][0], rp_mp_val[2][0], rp_mp_val[3][0], rp_mp_val[4][0],
+               rp_mp_val[5][0], rp_mp_val[5][1], rp_mp_val[5][2]);
+    int n = MIN(rp_mp_n, 24);
+    for (int j = rp_mp_n - n; j < rp_mp_n; j++)
+    {
+        int i = j % 24;
+        my_fprintf(f, "mode prop change t=%d %08X = %X %X %X\n", rp_mp_log[i].t, rp_mp_log[i].prop,
+                   rp_mp_log[i].v0, rp_mp_log[i].v1, rp_mp_log[i].v2);
+    }
+}
+
 static FILE *rp_open_log(void)
 {
     FILE *f = FIO_CreateFileOrAppend(RP_LOG);
@@ -92,6 +133,7 @@ static FILE *rp_open_log(void)
         my_fprintf(f, "\n===== %s, t=%d ms, lv=%d movie=%d shootmode=%X dispsize=%d rec=%d =====\n",
                    build_version, get_ms_clock(), lv, is_movie_mode(), shooting_mode,
                    lv_dispsize, RECORDING ? 1 : 0);
+        rp_mp_dump(f);
     }
     return f;
 }
@@ -2074,6 +2116,12 @@ static struct menu_entry rv_menu[] = {
     },
 };
 
+static MENU_UPDATE_FUNC(rp_mp_menu_update)
+{
+    MENU_SET_VALUE("SM %X S2 %X ST %X LMS %X mv %d", rp_mp_val[0][0], rp_mp_val[1][0],
+                   rp_mp_val[2][0], rp_mp_val[3][0], is_movie_mode() ? 1 : 0);
+}
+
 static struct menu_entry rp_menu[] = {
     {
         .name   = "M50 RAW probe",
@@ -2089,6 +2137,20 @@ static struct menu_entry rp_menu[] = {
                 .choices = CHOICES("0x66 (default, no flash)", "0x63 (test, flashes)", "Canon menu (test, flashes)", "Play (test)", "0x64 (test, flashes)", "0x65 (test, flashes)", "0x68 (test, flashes)"),
                 .help   = "Canon screen kept behind the ML menu in LiveView. Saved.",
                 .help2  = "Next menu open. 0x66 = default, stays visible (tested). Others get painted over.",
+            },
+            {
+                .name   = "Mode props (live)",
+                .update = rp_mp_menu_update,
+                .help   = "Raw mode properties: turn the dial photo<->video and watch.",
+                .help2  = "SM=SHOOTING_MODE, S2=_2, ST=SHOOTING_TYPE, LMS=LV_MOVIE_SELECT. Logged at REC.",
+            },
+            {
+                .name   = "Video-mode detect (v19)",
+                .priv   = &m50_movie_detect,
+                .max    = 1,
+                .choices = CHOICES("OFF (old: never movie)", "ON"),
+                .help   = "ON: video dial counts as movie mode (SHOOTING_MODE/_2 = 0x14 or TYPE 4).",
+                .help2  = "OFF if overlays act odd in video mode.",
             },
             {
                 .name   = "ML menu keep-alive (test)",

@@ -149,6 +149,11 @@ volatile int lv_paused = 0; // not a property, but related
 
 int get_expsim();
 
+#ifdef CONFIG_M50
+#include "config.h"
+CONFIG_INT("m50.moviedet", m50_movie_detect, 1);
+extern volatile uint32_t shooting_type;
+#endif
 bool FAST is_movie_mode()
 {
     #ifdef CONFIG_NO_DEDICATED_MOVIE_MODE
@@ -161,6 +166,15 @@ bool FAST is_movie_mode()
             && get_expsim() == 2  // movie enabled, but photo display is considered photo mode
             #endif
         ;
+    #elif defined(CONFIG_M50)
+    /* Nick's fork v19: on the M50 the VIDEO dial position read
+     * shooting_mode (PROP_SHOOTING_MODE_2) = 3, same as photo M (probe17-19).
+     * Also accept the other documented movie indicators; raw values are
+     * logged by raw_probe.c to pin down the right one. Menu-switchable. */
+    if (!m50_movie_detect) return shooting_mode == SHOOTMODE_MOVIE;
+    return shooting_mode == SHOOTMODE_MOVIE ||
+           shooting_mode_custom == SHOOTMODE_MOVIE ||
+           shooting_type == 4;
     #else
     return shooting_mode == SHOOTMODE_MOVIE;
     #endif
