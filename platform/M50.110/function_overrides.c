@@ -126,20 +126,13 @@ void _EngDrvOut(uint32_t reg, uint32_t value)
    return;
 }
 
-// No shamem on D8, reads are done directly.
-// (from Bilal Fakhouri's M50 work, e4ad4ddd2)
+// No shamem on D8. Bilal Fakhouri's direct 0xDxxxxxxx read was tried in
+// 5601aa78f, but legacy ML code calls shamem_read with arbitrary addresses
+// at boot, so the safe stub is back. FPS registers are read directly in
+// raw_probe.c instead, only when LiveView is running.
 uint32_t shamem_read(uint32_t addr)
 {
-     if(addr >> 28 != 0xD)
-     {
-       // For now block any attempts to r/w outside 0xDxxxxxxx range.
-       // Those are likely just wrong, coming from legacy code.
-       // Log them instead.
-      DryosDebugMsg(0, 15, "shamem_read from %08x - aborted", addr);
-      return 0;
-     }
-
-     return *(uintptr_t*)addr;
+   return 0;
 }
 
 void _engio_write(uint32_t* reg_list)

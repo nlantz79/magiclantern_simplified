@@ -181,6 +181,18 @@ void log_cmos_command_buffer(void *cmos_buf, uint32_t lr)
 
 static unsigned int init()
 {
+    if (is_camera("M50", "1.1.0"))
+    {
+        /* The CMOS_write hook is installed at module load time, and modules
+         * autoload at boot: 5601aa78f did not boot with it. Only hook when
+         * the user asks for it by creating ML/SETTINGS/ADTG.EN */
+        uint32_t en_size;
+        if (FIO_GetFileSize("ML/SETTINGS/ADTG.EN", &en_size) != 0)
+        {
+            return 1;
+        }
+    }
+
     static uint8_t *log_buf = NULL;
     log_buf = malloc(MIN_LOG_BUF_SIZE);
     if (log_buf == NULL)
