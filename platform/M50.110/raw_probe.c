@@ -2569,19 +2569,7 @@ void __attribute__((noinline, naked, aligned(4))) cx_hook_2(void)
         "ldr pc, =0xE057197D\n"
         ".ltorg\n");
 }
-/* 3: E051FADA: push {r3-r7,lr}; mov r6,r0; ldr r7,=0x65C4 (literal of the original); mov r4,r1  -> E051FAE2 */
-void __attribute__((noinline, naked, aligned(4))) cx_hook_3(void)
-{
-    asm volatile(CX_TRAMP_HEAD(3)
-        ".inst.n 0xB5F8\n"
-        ".inst.n 0x4606\n"
-        "ldr r7, =0x65C4\n"
-        ".inst.n 0x460C\n"
-        "ldr pc, =0xE051FAE3\n"
-        ".ltorg\n");
-}
-
-#define CX_NHOOKS 4
+#define CX_NHOOKS 3
 static struct patch cx_hook_patch[CX_NHOOKS];
 static uint8_t cx_hook_code[CX_NHOOKS][8];
 static int cx_hook_on;
@@ -2595,8 +2583,6 @@ static int cx_hook_install(void)
           .target_function_addr = (uint32_t)cx_hook_1, .description = "algsmgrStartEncode (task side) trace" },
         { .patch_addr = 0xE0571974, .orig_content = { 0x05, 0x46, 0x4F, 0xF4, 0xA0, 0x76, 0x91, 0x46 },
           .target_function_addr = (uint32_t)cx_hook_2, .description = "RscMgr request builder trace" },
-        { .patch_addr = 0xE051FADA, .orig_content = { 0xF8, 0xB5, 0x06, 0x46, 0x74, 0x4F, 0x0C, 0x46 },
-          .target_function_addr = (uint32_t)cx_hook_3, .description = "RscMgr dispatcher trace" },
     };
     memset(cx_hook_patch, 0, sizeof(cx_hook_patch));
     cx_tr_n = 0;
@@ -2631,7 +2617,6 @@ static void cx_hook_remove(void)
     unpatch_memory(CX_A_CBR);
     unpatch_memory(0xE024BBA4);
     unpatch_memory(0xE0571974);
-    unpatch_memory(0xE051FADA);
     cx_hook_on = 0;
 }
 
@@ -2815,6 +2800,7 @@ static int cx_run(uint32_t mgr, uint32_t *desc, const char *tag, uint32_t *ms)
 
 /* read the result of one encode, save it, free it. Returns the compressed total in *total (0 if nothing usable).
  * Always saves what the encoder wrote when it is sane (<= 2 x region size), even if it is bigger than the raw frame. */
+static int cx_quiet;      /* v27: multi-frame loop: no region scan, no file, no per-entry log */
 static int cx_collect(uint32_t mgr, const char *tag, const char *encfile, const char *lofile, const char *hifile,
                       uint32_t w, uint32_t h, uint32_t pitch, uint32_t addr, uint32_t frozen, uint32_t enc_ms, uint32_t *total_out, char *why, int whyn)
 {
@@ -2834,7 +2820,7 @@ static int cx_collect(uint32_t mgr, const char *tag, const char *encfile, const 
     int wr_ok = 1;
     if (sane)
     {
-        for (int k = 0; k < 2; k++)
+        for (int k = 0; k < 2 && !cx_quiet; k++)
         {   /* where did the compressed bytes land? last non-zero 4 KB block in each of our regions */
             const uint8_t *r = (const uint8_t *)(k ? cx_inj_hi : cx_inj_lo);
             int last = -1;
@@ -2851,16 +2837,16 @@ static int cx_collect(uint32_t mgr, const char *tag, const char *encfile, const 
         int bad = 0;
         for (uint32_t i = 0; i < n; i++)
         {
-            cx_log("[%s]   entry %d: addr %08X size %d%s", tag, i, ea[i], es[i], es[i] ? "" : " (empty)");
+            if (!cx_quiet) cx_log("[%s]   entry %d: addr %08X size %d%s", tag, i, ea[i], es[i], es[i] ? "" : " (empty)");
             if (es[i] > CX_OUT_BYTES) bad = 1;
             total += es[i];
         }
-        cx_log("[%s] main header via CPU alias %08X: %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X", tag, cx_cpu(ha),
+        if (!cx_quiet) cx_log("[%s] main header via CPU alias %08X: %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X", tag, cx_cpu(ha),
                MEM(cx_cpu(ha)), MEM(cx_cpu(ha) + 4), MEM(cx_cpu(ha) + 8), MEM(cx_cpu(ha) + 12), MEM(cx_cpu(ha) + 16), MEM(cx_cpu(ha) + 20),
                MEM(cx_cpu(ha) + 24), MEM(cx_cpu(ha) + 28), MEM(cx_cpu(ha) + 32), MEM(cx_cpu(ha) + 36), MEM(cx_cpu(ha) + 40),
                MEM(cx_cpu(ha) + 44), MEM(cx_cpu(ha) + 48));
         if (bad || total > 2 * CX_OUT_BYTES) { snprintf(why, whyn, "sizes implausible (total %d): not saved", total); sane = 0; }
-        else
+        else if (!cx_quiet)
         {
             static struct cx_fhdr H;
             memset(&H, 0, sizeof(H));
@@ -2893,7 +2879,7 @@ static int cx_collect(uint32_t mgr, const char *tag, const char *encfile, const 
         uint64_t tf = get_us_clock();
         while ((MEM(mgr + CX_F_CNT0) || MEM(mgr + CX_F_CNT1)) && get_us_clock() - tf < 500000) msleep(2);
         cx_log("[%s] counters after free %d/%d (%d us)", tag, MEM(mgr + CX_F_CNT0), MEM(mgr + CX_F_CNT1), (int)(get_us_clock() - tf));
-        msleep(300);
+        if (!cx_quiet) msleep(300);
     }
     if (!sane) return -2;
     *total_out = total + hs;
@@ -2951,18 +2937,36 @@ static void cx_repack_lsb14(uint32_t base, uint32_t pitch, uint32_t w, uint32_t 
     }
 }
 
+static void cx_repack_to(uint32_t dst, uint32_t src, uint32_t pitch, uint32_t w, uint32_t h)
+{   /* same as cx_repack_lsb14 but source and destination are different buffers (source normally in cached RAM) */
+    for (uint32_t y = 0; y < h; y++)
+    {
+        const struct raw_pixblock *p = (const struct raw_pixblock *)(src + y * pitch);
+        uint16_t *o = (uint16_t *)(dst + y * pitch);
+        for (uint32_t x = 0; x < w; x += 8, p++, o += 7)
+        {
+            uint64_t v0 = p->a, v1 = p->b_lo | (p->b_hi << 12), v2 = p->c_lo | (p->c_hi << 10), v3 = p->d_lo | (p->d_hi << 8);
+            uint64_t v4 = p->e_lo | (p->e_hi << 6), v5 = p->f_lo | (p->f_hi << 4), v6 = p->g_lo | (p->g_hi << 2), v7 = p->h;
+            uint64_t lo = v0 | (v1 << 14) | (v2 << 28) | (v3 << 42) | (v4 << 56);
+            uint64_t hi = (v4 >> 8) | (v5 << 6) | (v6 << 20) | (v7 << 34);
+            o[0] = lo; o[1] = lo >> 16; o[2] = lo >> 32; o[3] = lo >> 48;
+            o[4] = hi; o[5] = hi >> 16; o[6] = hi >> 32;
+        }
+    }
+}
+
 static void cx_encode_one(void)
 {
     if (rp_busy) return;
     rp_busy = 1;
     uint32_t t0 = get_ms_clock();
-    cx_log("==== v26 CRX encode ONE frame, build %s, lv=%d movie=%d allow=%d", build_version, lv, is_movie_mode(), cx_allow);
+    cx_log("==== v27 CRX encode (single + 12-frame chain), build %s, lv=%d movie=%d allow=%d", build_version, lv, is_movie_mode(), cx_allow);
     FILE *f = 0;
     int raw_started = 0, rd_started = 0, leak = 0, flag_touched = 0;
     uint32_t mgr = 0;
     void *ob_lo = 0, *ob_hi = 0;            /* v22: our own encoder output regions (never freed once algsmgr has seen them) */
     int ob_used = 0;
-    char res[96] = "BUG: exited without a reason (see CRXPRB.LOG)";
+    char res[140] = "BUG: exited without a reason (see CRXPRB.LOG)";
 
     if (!cx_allow) { snprintf(res, sizeof(res), "switch 'CRX probe: allow encoder' ON first"); goto out; }
     if (RECORDING) { snprintf(res, sizeof(res), "stop recording first"); goto out; }
@@ -3058,7 +3062,62 @@ static void cx_encode_one(void)
         if (cr) { snprintf(res, sizeof(res), "A: %s", why[0] ? why : "collect failed"); leak = (cr == -1); goto out; }
         uint32_t bpp100 = (uint32_t)((uint64_t)total * 800 / (w * h));
         cx_log("A lsb14: compressed %d B (%d.%02d bits/px) vs raw %d B (14 bit packed = 14.00 bits/px)", total, bpp100 / 100, bpp100 % 100, rawbytes);
-        snprintf(res, sizeof(res), "lossless %d.%02d bpp (%d%% of raw) %d ms", bpp100 / 100, bpp100 % 100, (int)((uint64_t)total * 100 / rawbytes), enc_ms);
+        snprintf(res, sizeof(res), "lossless %d.%02d bpp, %d pct of raw", bpp100 / 100, bpp100 % 100, (int)((uint64_t)total * 100 / rawbytes));
+        cx_log("first frame: %d.%02d bpp = %d pct of raw; encoder time (callback minus our answer) see log above", bpp100 / 100, bpp100 % 100, (int)((uint64_t)total * 100 / rawbytes));
+
+        /* v27: the whole per-frame chain on 12 LIVE frames (Canon keeps writing buffer 1): copy to cached RAM, repack in cached
+         * RAM, copy into the frozen buffer, encode, free. Times are logged per frame and summed. */
+        {
+            const int NF = 12;
+            void *m1 = fio_malloc(rawbytes + 64), *m2 = fio_malloc(rawbytes + 64);
+            if (!m1 || !m2) { cx_log("multi-frame: no memory for the two cached work buffers (%08X %08X)", (uint32_t)m1, (uint32_t)m2); if (m1) fio_free(m1); if (m2) fio_free(m2); snprintf(res + strlen(res), sizeof(res) - strlen(res), "; multi: no memory"); }
+            else
+            {
+                uint32_t s_cp = 0, s_rp = 0, s_wb = 0, s_en = 0, s_sz = 0, s_all = 0;
+                int done = 0, stuck = 0;
+                uint32_t t_all = get_ms_clock();
+                for (int fi = 0; fi < NF; fi++)
+                {
+                    uint32_t ta = get_ms_clock();
+                    memcpy(m1, (void *)b1, rawbytes);
+                    uint32_t tb = get_ms_clock();
+                    cx_repack_to((uint32_t)m2, (uint32_t)m1, pitch, w, h);
+                    uint32_t tc = get_ms_clock();
+                    memcpy((void *)b0, m2, rawbytes);
+                    uint32_t td = get_ms_clock();
+                    if (fi == NF - 1)
+                    {
+                        FILE *o = FIO_CreateFile("ML/LOGS/CRXRAW2.BIN");
+                        if (o) { FIO_WriteFile(o, m1, rawbytes); FIO_CloseFile(o); }
+                        cx_quiet = 0;
+                    }
+                    else cx_quiet = 1;
+                    uint32_t em = 0, tot = 0;
+                    char wy[64] = "";
+                    int r2 = cx_run(mgr, desc, "F", &em);
+                    if (r2) { stuck = 1; cx_log("frame %d: encode %s", fi, r2 == 1 ? "TIMEOUT" : "start failed"); break; }
+                    int c2 = cx_collect(mgr, "F", "ML/LOGS/CRXENC2.BIN", "ML/LOGS/CRXLO2.BIN", "ML/LOGS/CRXHI2.BIN", w, h, pitch, desc[6], 0, em, &tot, wy, sizeof(wy));
+                    cx_quiet = 0;
+                    if (c2) { cx_log("frame %d: collect failed: %s", fi, wy); break; }
+                    uint32_t te2 = get_ms_clock();
+                    cx_log("frame %d: copy-in %d ms, repack %d ms, copy-out %d ms, encode %d ms, %d B (%d.%02d bpp), frame total %d ms", fi,
+                           (int)(tb - ta), (int)(tc - tb), (int)(td - tc), (int)em, tot, (int)((uint64_t)tot * 800 / (w * h) / 100), (int)((uint64_t)tot * 800 / (w * h) % 100), (int)(te2 - ta));
+                    s_cp += tb - ta; s_rp += tc - tb; s_wb += td - tc; s_en += em; s_sz += tot; s_all += te2 - ta; done++;
+                }
+                cx_quiet = 0;
+                uint32_t wall = get_ms_clock() - t_all;
+                if (done)
+                {
+                    uint32_t avg = s_sz / done, bpa = (uint32_t)((uint64_t)avg * 800 / (w * h));
+                    cx_log("multi-frame: %d frames in %d ms wall; averages: copy-in %d, repack %d, copy-out %d, encode %d ms, frame %d ms; %d B = %d.%02d bpp",
+                           done, wall, s_cp / done, s_rp / done, s_wb / done, s_en / done, s_all / done, avg, bpa / 100, bpa % 100);
+                    snprintf(res + strlen(res), sizeof(res) - strlen(res), "; %d frames: encode %d ms, cpu %d ms/frame, avg %d.%02d bpp",
+                             done, s_en / done, (s_cp + s_rp + s_wb) / done, bpa / 100, bpa % 100);
+                }
+                if (stuck) { leak = 1; snprintf(res + strlen(res), sizeof(res) - strlen(res), "; STUCK at frame %d", done); }
+                else { fio_free(m1); fio_free(m2); }
+            }
+        }
         snprintf(res + strlen(res), sizeof(res) - strlen(res), " - restart the camera");
     }
     cx_tr_dump();
