@@ -752,12 +752,25 @@ static void rp_dumpf(void)
 /* v9: 3 x 1.6 MB (5 MB) ran clean on Nick's camera. Allow up to 8 slots but
  * keep the whole ring under a 16 MB budget (far below the ~87 MB that
  * crashed v5). 720p -> 8 slots (12.9 MB), 1080p -> 4 slots (14.5 MB). */
-#define RP_REC_SLOTS    8
-#define RP_REC_BUDGET   (16 * 1024 * 1024)
+#define RP_REC_SLOTS    32      /* v10: small/10-bit frames may use more, still bounded by budget */
+#define RP_REC_BUDGET   (rp_rec_budget_tab[rp_rec_budget] * 1024 * 1024)
 #define RP_ALIGN        512     /* card sector: every write starts and ends aligned */
 #define RP_TRAIL        "ML/LOGS/RECTRAIL.LOG"
 
-static int rp_rec_res = 3;      /* 0 full buffer, 1 active, 2 1920x1080, 3 1280x720, 4 640x360 */
+/* v10 presets: w x h (0 = full buffer / active area). x multiple of 8, y even */
+static const int rp_res_w[] = { 0, 0, 1920, 1920, 1600, 1280, 1280, 1152, 640 };
+static const int rp_res_h[] = { 0, 0, 1080,  800,  900,  720,  540,  648, 360 };
+#define RP_RES_1280x720 5
+static int rp_rec_res = RP_RES_1280x720;
+static int rp_rec_bits = 0;     /* 0: 14-bit, 1: 12-bit, 2: 10-bit */
+static const int rp_bits_tab[] = { 14, 12, 10 };
+static int rp_rec_div = 0;      /* keep every (div+1)-th LV frame: paced, regular drops */
+static int rp_rec_budget = 0;   /* ring memory: 16 MB proven (v9); 24/32 untested */
+static const int rp_rec_budget_tab[] = { 16, 24, 32 };
+static int rp_rec_ovf_stop = 0; /* 0: drop frames when the ring is full, 1: stop recording */
+/* last measured card write speed (KB/s) from a REC run, for fps estimates */
+CONFIG_INT("m50.rec.kbs", rp_rec_kbs, 16000);
+static int rp_lv_fps1000 = 23976;  /* v9 MLV timestamps: 41.70 ms / frame in movie LV */
 static int rp_rec_frames = 0;   /* index into rp_rec_frames_tab */
 static int rp_rec_to_card = 0;  /* 0: RAM only (no file), 1: also write MLV */
 static int rp_rec_cached = 1;   /* 0 uncached memcpy, 1 cached (v8: 29-38 ms/frame at 720p, stable) */
@@ -772,6 +785,66 @@ static void *rp_rec_slot[RP_REC_SLOTS];
 static int rp_rec_nslots = 1;
 static int rp_rec_slot_bytes;
 static FILE *rp_rec_file;
+
+/* per-frame timing, dumped to ML/LOGS/RECFRM.CSV after a run (tearing study) */
+#define RP_FT_MAX 2000
+static struct { uint32_t ctr, t_us, copy_us, ctr_after; } rp_ft[RP_FT_MAX];
+
+static int rp_res_dims(struct rp_geom *g, int res, int *cw, int *ch)
+{
+    int aw = (g->w - g->x1) & ~7, ah = (g->h - g->y1) & ~1;
+    if (res == 0) { *cw = g->w; *ch = g->h; return 0; }
+    *cw = res == 1 ? aw : MIN(rp_res_w[res], aw);
+    *ch = res == 1 ? ah : MIN(rp_res_h[res], ah);
+    return 1;
+}
+
+/* 14-bit Canon/ML packing (MSB-first bit stream in little-endian 16-bit words)
+ * -> 12 or 10 bit, same packing (what mlv_lite writes). 8 pixels per step. */
+static void rp_pack_row(uint16_t *o, const uint16_t *in, int w, int bits)
+{
+    for (int x = 0; x < w; x += 8, in += 7)
+    {
+        uint32_t w0 = in[0], w1 = in[1], w2 = in[2], w3 = in[3], w4 = in[4], w5 = in[5], w6 = in[6];
+        uint32_t p0 = w0 >> 2;
+        uint32_t p1 = ((w0 & 3) << 12)    | (w1 >> 4);
+        uint32_t p2 = ((w1 & 15) << 10)   | (w2 >> 6);
+        uint32_t p3 = ((w2 & 63) << 8)    | (w3 >> 8);
+        uint32_t p4 = ((w3 & 255) << 6)   | (w4 >> 10);
+        uint32_t p5 = ((w4 & 1023) << 4)  | (w5 >> 12);
+        uint32_t p6 = ((w5 & 4095) << 2)  | (w6 >> 14);
+        uint32_t p7 = w6 & 16383;
+        if (bits == 12)
+        {
+            p0 >>= 2; p1 >>= 2; p2 >>= 2; p3 >>= 2; p4 >>= 2; p5 >>= 2; p6 >>= 2; p7 >>= 2;
+            o[0] = (p0 << 4) | (p1 >> 8);
+            o[1] = ((p1 & 0xFF) << 8) | (p2 >> 4);
+            o[2] = ((p2 & 0xF) << 12) | p3;
+            o[3] = (p4 << 4) | (p5 >> 8);
+            o[4] = ((p5 & 0xFF) << 8) | (p6 >> 4);
+            o[5] = ((p6 & 0xF) << 12) | p7;
+            o += 6;
+        }
+        else
+        {
+            p0 >>= 4; p1 >>= 4; p2 >>= 4; p3 >>= 4; p4 >>= 4; p5 >>= 4; p6 >>= 4; p7 >>= 4;
+            o[0] = (p0 << 6) | (p1 >> 4);
+            o[1] = ((p1 & 0xF) << 12) | (p2 << 2) | (p3 >> 8);
+            o[2] = ((p3 & 0xFF) << 8) | (p4 >> 2);
+            o[3] = ((p4 & 3) << 14) | (p5 << 4) | (p6 >> 6);
+            o[4] = ((p6 & 0x3F) << 10) | p7;
+            o += 5;
+        }
+    }
+}
+
+/* sustained fps estimate: min(LV rate / skip, card speed / frame size) */
+static int rp_est_fps100(int fbytes)
+{
+    int lv100 = rp_lv_fps1000 / 10 / (rp_rec_div + 1);
+    int card100 = fbytes ? (int)((int64_t)rp_rec_kbs * 1024 * 100 / fbytes) : lv100;
+    return MIN(lv100, card100);
+}
 
 /* clean+invalidate D-cache lines (Cortex-A9, 32 B lines) for a buffer we only
  * read through its cacheable alias; clean+inv never loses data */
@@ -841,6 +914,19 @@ static void rp_rec_writer(void *unused)
     rp_rec_wr_done = 1;
 }
 
+static MENU_UPDATE_FUNC(rp_rec_est_update)
+{
+    /* movie-mode LV geometry verified on Nick's camera: 2096x1164, OB 88/34 */
+    struct rp_geom g = { .w = 2096, .h = 1164, .x1 = 88, .y1 = 34 };
+    int cw, ch;
+    rp_res_dims(&g, rp_rec_res, &cw, &ch);
+    int bits = rp_rec_res == 0 ? 14 : rp_bits_tab[rp_rec_bits];
+    if (bits != 14) cw &= ~7;
+    int fb = (32 + cw * bits / 8 * ch + RP_ALIGN - 1) & ~(RP_ALIGN - 1);
+    int e = rp_est_fps100(fb);
+    MENU_SET_RINFO("~%d.%d fps", e / 100, (e % 100) / 10);
+}
+
 static void rp_rec_test(void)
 {
     if (rp_busy) return;
@@ -851,9 +937,9 @@ static void rp_rec_test(void)
         rp_busy = 0;
         return;
     }
-    rp_trail("=== REC test start: res %d frames %d copy %s card %d",
-             rp_rec_res, rp_rec_frames_tab[rp_rec_frames],
-             rp_rec_cached ? "cached" : "uncached", rp_rec_to_card);
+    rp_trail("=== REC test start: res %d bits %d skip %d budget %d ovf-stop %d frames %d copy %s card %d",
+             rp_rec_res, rp_bits_tab[rp_rec_bits], rp_rec_div + 1, rp_rec_budget_tab[rp_rec_budget], rp_rec_ovf_stop,
+             rp_rec_frames_tab[rp_rec_frames], rp_rec_cached ? "cached" : "uncached", rp_rec_to_card);
     FILE *f = rp_open_log();
     int nslots = 0;
     rp_rec_file = 0;
@@ -877,16 +963,29 @@ static void rp_rec_test(void)
     /* crop: offsets keep the RGGB phase (x multiple of 8, y even) */
     int aw = (g.w - g.x1) & ~7, ah = (g.h - g.y1) & ~1;
     int cx = 0, cy = 0, cw = g.w, ch = g.h;
-    if (rp_rec_res >= 1)
+    if (rp_res_dims(&g, rp_rec_res, &cw, &ch))
     {
-        static const int rw[] = { 0, 0, 1920, 1280, 640 };
-        static const int rh[] = { 0, 0, 1080, 720, 360 };
-        cw = rp_rec_res == 1 ? aw : MIN(rw[rp_rec_res], aw);
-        ch = rp_rec_res == 1 ? ah : MIN(rh[rp_rec_res], ah);
         cx = g.x1 + (((aw - cw) / 2) & ~7);
         cy = g.y1 + (((ah - ch) / 2) & ~1);
     }
-    int cpitch = cw * 7 / 4;
+    int bits = rp_bits_tab[rp_rec_bits];
+    if (rp_rec_res == 0) bits = 14;             /* full buffer: width may not be a multiple of 8 */
+    if (bits != 14) cw &= ~7;
+    int cpitch = cw * bits / 8;
+    int skip = rp_rec_div + 1;
+
+    /* measure the real LV frame rate (v9 MLV: 23.98 fps in movie mode;
+     * D128 guesses of 20/25 were wrong) */
+    {
+        uint32_t c0 = rp_ctr(); int t0 = get_ms_clock();
+        while (rp_ctr() == c0 && get_ms_clock() - t0 < 300) msleep(1);
+        uint32_t c1 = rp_ctr(); uint64_t u1 = get_us_clock();
+        while (rp_ctr() - c1 < 6 && get_ms_clock() - t0 < 1000) msleep(1);
+        uint32_t c2 = rp_ctr(); uint64_t u2 = get_us_clock();
+        if (c2 - c1 >= 3 && u2 > u1)
+            rp_lv_fps1000 = (int)((uint64_t)(c2 - c1) * 1000000000ull / (u2 - u1));
+        rp_trail("LV rate: %d ticks in %d us = %d mfps", c2 - c1, (int)(u2 - u1), rp_lv_fps1000);
+    }
     int fbytes = cpitch * ch;
     int nframes = rp_rec_frames_tab[rp_rec_frames];
     int until_half = (nframes == 0);
@@ -898,7 +997,8 @@ static void rp_rec_test(void)
      * straddled sectors and the card ran at 4.9 MB/s instead of 13.5 MB/s */
     rp_rec_slot_bytes = (sizeof(mlv_vidf_hdr_t) + fbytes + RP_ALIGN - 1) & ~(RP_ALIGN - 1);
     int want = COERCE(RP_REC_BUDGET / rp_rec_slot_bytes, 2, RP_REC_SLOTS);
-    rp_trail("crop %dx%d at %d,%d, %d B/frame, alloc %d x %d B", cw, ch, cx, cy, fbytes, want, rp_rec_slot_bytes);
+    rp_trail("crop %dx%d at %d,%d, %d bit, skip %d, %d B/frame, budget %d MB, alloc %d x %d B",
+             cw, ch, cx, cy, bits, skip, fbytes, rp_rec_budget_tab[rp_rec_budget], want, rp_rec_slot_bytes);
     for (nslots = 0; nslots < want; nslots++)
     {
         rp_rec_slot[nslots] = fio_malloc(rp_rec_slot_bytes);
@@ -908,8 +1008,9 @@ static void rp_rec_test(void)
                rp_rec_slot_bytes - sizeof(mlv_vidf_hdr_t) - fbytes);
     }
     rp_rec_nslots = nslots;
-    my_fprintf(f, "rec: crop %dx%d at (%d,%d) of %dx%d, %d B/frame, %d slots, %d frames, %s copy\n",
-               cw, ch, cx, cy, g.w, g.h, fbytes, nslots, nframes, rp_rec_cached ? "cached" : "uncached");
+    my_fprintf(f, "rec: crop %dx%d at (%d,%d) of %dx%d, %d bit, keep 1/%d, %d B/frame, %d slots, %d frames, %s copy, est %d fps x100\n",
+               cw, ch, cx, cy, g.w, g.h, bits, skip, fbytes, nslots, nframes, rp_rec_cached ? "cached" : "uncached",
+               rp_est_fps100(rp_rec_slot_bytes));
     if (nslots < 2)
     {
         NotifyBox(5000, "REC test: not enough memory (%d slots)", nslots);
@@ -930,7 +1031,7 @@ static void rp_rec_test(void)
 
     /* frame period: 0xD128 looked like ms per frame (30/40/50) - unverified */
     int period = MEM(UNCACHEABLE(0xD128));
-    int fps1000 = (period >= 10 && period <= 100) ? 1000000 / period : 30000;
+    int fps1000 = rp_lv_fps1000 / skip;
 
     /* MLV headers, use the first slot as scratch (it is fio_malloc'ed) */
     {
@@ -958,9 +1059,9 @@ static void rp_rec_test(void)
         ri->raw_info.height = ch;
         ri->raw_info.pitch = cpitch;
         ri->raw_info.frame_size = fbytes;
-        ri->raw_info.bits_per_pixel = 14;
-        ri->raw_info.black_level = rp_black(g.buf, g.pitch, g.x1, g.y1, g.h);
-        ri->raw_info.white_level = RP_WHITE_LEVEL;
+        ri->raw_info.bits_per_pixel = bits;
+        ri->raw_info.black_level = rp_black(g.buf, g.pitch, g.x1, g.y1, g.h) >> (14 - bits);
+        ri->raw_info.white_level = RP_WHITE_LEVEL >> (14 - bits);
         ri->raw_info.cfa_pattern = 0x02010100;
         ri->raw_info.exposure_bias[0] = 0;
         ri->raw_info.exposure_bias[1] = 1;
@@ -998,7 +1099,7 @@ static void rp_rec_test(void)
             goto out;
         }
         my_fprintf(f, "rec: fps guess %d.%03d (D128=%d), black %d white %d\n",
-                   fps1000 / 1000, fps1000 % 1000, period, ri->raw_info.black_level, RP_WHITE_LEVEL);
+                   fps1000 / 1000, fps1000 % 1000, period, ri->raw_info.black_level, ri->raw_info.white_level);
     }
 
     rp_rec_head = rp_rec_tail = 0;
@@ -1021,8 +1122,8 @@ static void rp_rec_test(void)
     else
         NotifyBox(2000, "REC test: recording %d frames (half-shutter stops)", nframes);
     uint32_t file_bytes = 0;
-    int captured = 0, missed = 0, ring_full = 0, copy_ms = 0, max_copy = 0, torn = 0;
-    uint32_t last = rp_ctr(), first_ctr = 0;
+    int captured = 0, missed = 0, ring_full = 0, copy_ms = 0, max_copy = 0, torn = 0, ovf_stop = 0;
+    uint32_t last = rp_ctr(), first_ctr = 0, last_k = 0;
     int t_start = get_ms_clock();
     uint64_t us0 = get_us_clock();
     while (captured < nframes)
@@ -1036,12 +1137,19 @@ static void rp_rec_test(void)
             msleep(1);
             continue;
         }
-        if (captured) missed += (int)(c - last) - 1;
-        else first_ctr = c;
+        uint64_t u_seen = get_us_clock();
         last = c;
+        if (!captured && !first_ctr) first_ctr = c;
+        /* v10 pacing: only every skip-th LV frame is wanted, so drops are
+         * regular (e.g. exactly 12 fps) instead of random */
+        uint32_t k = (c - first_ctr) / skip;
+        if ((c - first_ctr) % skip) continue;
+        if (captured) missed += (int)(k - last_k) - 1;
+        last_k = k;
         if (rp_rec_file && rp_rec_head - rp_rec_tail >= nslots)
         {
             ring_full++;
+            if (rp_rec_ovf_stop) { ovf_stop = 1; break; }
             continue;
         }
         int i = rp_rec_head % rp_rec_nslots;
@@ -1049,8 +1157,8 @@ static void rp_rec_test(void)
         memset(v, 0, sizeof(*v));
         memcpy(v->blockType, "VIDF", 4);
         v->blockSize = rp_rec_slot_bytes;
-        v->timestamp = get_us_clock() - us0;
-        v->frameNumber = c - first_ctr;     /* gaps = dropped frames */
+        v->timestamp = u_seen - us0;
+        v->frameNumber = (c - first_ctr) / skip;    /* gaps = dropped frames */
         v->cropPosX = cx & ~7;
         v->cropPosY = cy & ~1;
         v->panPosX = cx;
@@ -1058,27 +1166,41 @@ static void rp_rec_test(void)
         void *dst = (void *)v + sizeof(*v);
         uint32_t src = g.buf + cy * g.pitch + cx * 7 / 4;
         int t0 = get_ms_clock();
+        uint64_t uc0 = get_us_clock();
         if (rp_rec_cached)
         {
             uint32_t s = (uint32_t)CACHEABLE(src);
-            rp_dcache_clean_inv(s, (ch - 1) * g.pitch + cpitch);
-            for (int y = 0; y < ch; y++)
-            {
-                memcpy(dst + y * cpitch, (void *)(s + y * g.pitch), cpitch);
-                /* no yields here: the cached copy should finish within one
-                 * LV frame (50 ms), which is what avoids tearing */
-            }
+            rp_dcache_clean_inv(s, (ch - 1) * g.pitch + cw * 7 / 4);
+            /* no yields here: the copy should finish within one LV frame */
+            if (bits == 14)
+                for (int y = 0; y < ch; y++)
+                    memcpy(dst + y * cpitch, (void *)(s + y * g.pitch), cpitch);
+            else
+                for (int y = 0; y < ch; y++)
+                    rp_pack_row(dst + y * cpitch, (void *)(s + y * g.pitch), cw, bits);
         }
         else
         {
             for (int y = 0; y < ch; y++)
             {
-                memcpy(dst + y * cpitch, UNCACHEABLE(src + y * g.pitch), cpitch);
+                if (bits == 14)
+                    memcpy(dst + y * cpitch, UNCACHEABLE(src + y * g.pitch), cpitch);
+                else
+                    rp_pack_row(dst + y * cpitch, UNCACHEABLE(src + y * g.pitch), cw, bits);
                 if ((y & 127) == 127) msleep(1);    /* let Canon tasks run */
             }
         }
+        uint64_t uc1 = get_us_clock();
         int dt = get_ms_clock() - t0;
-        if (rp_ctr() != c) torn++;          /* a new frame started during the copy */
+        uint32_t c_after = rp_ctr();
+        if (c_after != c) torn++;           /* a new frame started during the copy */
+        if (captured < RP_FT_MAX)
+        {
+            rp_ft[captured].ctr = c;
+            rp_ft[captured].t_us = (uint32_t)(u_seen - us0);
+            rp_ft[captured].copy_us = (uint32_t)(uc1 - uc0);
+            rp_ft[captured].ctr_after = c_after;
+        }
         copy_ms += dt;
         max_copy = MAX(max_copy, dt);
         /* the slot is fio_malloc'ed = uncacheable alias, nothing to flush;
@@ -1095,7 +1217,8 @@ static void rp_rec_test(void)
     int t_cap = get_ms_clock() - t_start;
     uint32_t canon_frames = last - first_ctr + 1;
 
-    rp_trail("capture done: %d frames, %d missed, %d ring-full, %d ms", captured, missed, ring_full, t_cap);
+    rp_trail("capture done: %d frames, %d missed, %d ring-full, %d ms%s", captured, missed, ring_full, t_cap,
+             ovf_stop ? ", stopped: ring full" : "");
     rp_rec_stop = 1;
     for (int t = 0; t < 300 && !rp_rec_wr_done; t++)
     {
@@ -1106,6 +1229,25 @@ static void rp_rec_test(void)
     int t_total = get_ms_clock() - t_start;
 
     int wkbs = rp_rec_write_ms ? (int)((uint64_t)rp_rec_written_bytes / rp_rec_write_ms) : 0;
+    /* remember the sustained card speed for the menu fps estimates (only if
+     * the run was long enough to mean something) */
+    if (rp_rec_written_bytes > 32 * 1024 * 1024 && wkbs > 1000) rp_rec_kbs = wkbs;
+    {
+        FILE *cf = FIO_CreateFile("ML/LOGS/RECFRM.CSV");
+        if (cf)
+        {
+            static char cb[4096];
+            int n = snprintf(cb, sizeof(cb), "idx,ctr,t_us,copy_us,ctr_after\n");
+            for (int j = 0; j < MIN(captured, RP_FT_MAX); j++)
+            {
+                n += snprintf(cb + n, sizeof(cb) - n, "%d,%d,%d,%d,%d\n", j, rp_ft[j].ctr - first_ctr,
+                              rp_ft[j].t_us, rp_ft[j].copy_us, rp_ft[j].ctr_after - first_ctr);
+                if (n > (int)sizeof(cb) - 80) { FIO_WriteFile(cf, cb, n); n = 0; }
+            }
+            if (n) FIO_WriteFile(cf, cb, n);
+            FIO_CloseFile(cf);
+        }
+    }
     int fps100 = t_cap ? (int)((int64_t)captured * 100000 / t_cap) : 0;
     if (until_half) nframes = captured;
     my_fprintf(f, "rec: captured %d/%d in %d ms, canon frames %d, missed %d, ring-full %d, torn %d\n",
@@ -1117,10 +1259,10 @@ static void rp_rec_test(void)
     my_fprintf(f, "rec: wrote %d frames (%d B) in %d ms of writing = %d KB/s, total %d ms, writer %s%s\n",
                rp_rec_tail, rp_rec_written_bytes, rp_rec_write_ms, wkbs, t_total,
                rp_rec_wr_done ? "done" : "STUCK", rp_rec_wr_err ? " WRITE ERROR" : "");
-    NotifyBox(10000, "REC: %d/%d frames, %d missed, %d.%02d fps, card %d KB/s%s",
+    NotifyBox(10000, "REC: %d/%d frames, %d missed, %d.%02d fps, card %d KB/s%s%s",
               captured, nframes, missed,
               fps100 / 100, fps100 % 100,
-              wkbs, rp_rec_wr_err ? " ERR" : "");
+              wkbs, rp_rec_wr_err ? " ERR" : "", ovf_stop ? " (ring full)" : "");
 
 out:
     rp_trail("cleanup");
@@ -1172,8 +1314,13 @@ CONFIG_INT("m50.menu.dlg", m50_menu_dlg, 0);
 
 int m50_menu_dlg_mode(void)
 {
+    /* v10: latched while the ML menu is open. v9 compared the live setting, so
+     * changing the backing option in the open menu made Canon's mode "wrong"
+     * and ML closed its own menu at once (MENUEVT: close reason 0x20063). */
     static const int modes[] = { 0x63, GUIMODE_MENU, GUIMODE_PLAY, 0x64, 0x65, 0x66, 0x68 };
-    return modes[COERCE(m50_menu_dlg, 0, COUNT(modes) - 1)];
+    static int latched = 0;
+    if (!gui_menu_shown()) latched = COERCE(m50_menu_dlg, 0, COUNT(modes) - 1);
+    return modes[latched];
 }
 
 static struct menu_entry rp_menu[] = {
@@ -1232,9 +1379,46 @@ static struct menu_entry rp_menu[] = {
             {
                 .name   = "REC test: resolution",
                 .priv   = &rp_rec_res,
-                .max    = 4,
-                .choices = CHOICES("Full buffer", "Active area", "1920x1080", "1280x720", "640x360"),
-                .help   = "Crop for the raw recording test (centered).",
+                .max    = 8,
+                .update = rp_rec_est_update,
+                .choices = CHOICES("Full buffer", "Active area", "1920x1080", "1920x800", "1600x900",
+                                   "1280x720", "1280x540", "1152x648", "640x360"),
+                .help   = "Centered crop. Right side: estimated sustained fps to card",
+                .help2  = "(min of LV rate and last measured card speed / frame size).",
+            },
+            {
+                .name   = "REC test: bit depth",
+                .priv   = &rp_rec_bits,
+                .max    = 2,
+                .update = rp_rec_est_update,
+                .choices = CHOICES("14-bit", "12-bit", "10-bit"),
+                .help   = "12/10-bit: smaller frames (86% / 71%), packed during the copy.",
+                .help2  = "Costs CPU; copy time per frame is logged. Ignored for Full buffer.",
+            },
+            {
+                .name   = "REC test: frame pacing",
+                .priv   = &rp_rec_div,
+                .max    = 3,
+                .update = rp_rec_est_update,
+                .choices = CHOICES("Every frame", "Every 2nd", "Every 3rd", "Every 4th"),
+                .help   = "Keep every Nth LV frame (24 -> 12 / 8 / 6 fps) so drops are",
+                .help2  = "regular instead of random. Header fps is set to match.",
+            },
+            {
+                .name   = "REC test: ring memory",
+                .priv   = &rp_rec_budget,
+                .max    = 2,
+                .choices = CHOICES("16 MB", "24 MB (untested)", "32 MB (untested)"),
+                .help   = "RAM buffer between capture and card. 16 MB ran fine (v9).",
+                .help2  = "v5 crashed at ~87 MB. If 24/32 freeze: battery out, back to 16.",
+            },
+            {
+                .name   = "REC test: when buffer full",
+                .priv   = &rp_rec_ovf_stop,
+                .max    = 1,
+                .choices = CHOICES("Drop frames", "Stop recording"),
+                .help   = "Drop: keep recording, skip frames the card can't take.",
+                .help2  = "Stop: end the clip at the first dropped frame (no gaps).",
             },
             {
                 .name   = "REC test: frames",
@@ -1256,16 +1440,17 @@ static struct menu_entry rp_menu[] = {
                 .priv   = &rp_rec_cached,
                 .max    = 1,
                 .choices = CHOICES("Uncached", "Cached+flush"),
-                .help   = "Cached+flush (default): ~30 ms/frame at 720p, no visible tearing.",
+                .help   = "Cached+flush (default): ~30-40 ms/frame at 720p 14-bit.",
                 .help2  = "Uncached: old method, ~145 ms/frame, torn frames.",
             },
             {
                 .name   = "Start raw REC test",
                 .priv   = rp_rec_test,
+                .update = rp_rec_est_update,
                 .select = run_in_separate_task,
                 .icon_type = IT_ACTION,
                 .help   = "Records LV raw to ML/LOGS/M50TEST.MLV, logs fps/drops.",
-                .help2  = "Half-shutter stops. Prototype: frames may be torn.",
+                .help2  = "Half-shutter stops. Frames can still tear on fast motion.",
             },
             {
                 .name   = "Log Canon raw state",
