@@ -76,3 +76,24 @@ counters 0/0, EncBufNum (mgr+0x394/+0x398) 0/0 before and after.
   "output region lower/upper: data up to ~X KB" and ML/LOGS/CRXLO.BIN / CRXHI.BIN (what the encoder wrote, whatever
   the ring list says). "Check candidates" now also dumps mgr+0x150, the semaphore pointer and the table entries Canon
   itself delivered (take a RAW still in photo mode first to see Canon's real values).
+
+## Status 2026-12-06 (Halifax)
+
+### Boot fix (confirmed on the camera)
+- Cause of the green-LED no-boot of 5601aa78f/5_CRX: the ML reservation (`_bss_end - 0xdc870`) left Canon's user_mem
+  (0x114920) below MINIMUM_USER_MEM_LEFT (0x80010) -> `while(1)` in boot-d678.c.
+- Fix: bss split around the 64 KB-aligned MMU space (`SPLIT=1`, implied by `CRX=1`). 7a (no CRX) and 7 (CRX) both boot.
+  Build-time `ASSERT(_bss_end <= 0x170000)` guards it.
+
+### CRX probe26 (7_CRX on the camera): "crx probe timeout"
+- Hook installed, two 4 MB regions allocated, but the resource CBR (E024B756) was never called (0 calls), algsmgr state
+  unchanged (+0x150 0, counters 0/0, EncBufNum 0/0), StartEncode returned 0, 8 s timeout. Same as probe22 (no hook yet):
+  the failure is upstream of the CBR.
+- ROM reading: RscMgr dispatcher E051FADA does `tbb` on message type (msg+8, < 0x5C); type 0x47 -> E051F08E (single call
+  site E051FBA8). Globals: RscMgr pointer at 0x653C, request queue object at 0x51CC (addresses only).
+- Open question: did algsmgrStartEncode (E024BBA4) run on its task, did it post the request (E0571970), and did RscMgr get it?
+
+### v23 probe (1d5b75947, CRX=1)
+- Trace hooks (record only): E024BBA4, E0571974, E051FADA(type 0x47), plus the CBR. Needs 3 remap pages ->
+  `M50_MMU_EXTRA_PAGES=2` (CRX build only): `_bss_end` 0x16db00, reserve 0x91290, Canon keeps 0x83690.
+- If no CBR within 2.5 s and exactly one request was seen, the probe calls the CBR itself with our two regions.
