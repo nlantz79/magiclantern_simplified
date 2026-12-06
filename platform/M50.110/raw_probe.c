@@ -42,6 +42,7 @@
 #include <version.h>
 #include <raw.h>
 #include <chdk-dng.h>
+#include <config.h>
 
 #define RP_LOG          "ML/LOGS/RAWPRB.LOG"
 #define RP_DUMP         "ML/LOGS/RAWBUF.BIN"
@@ -958,7 +959,11 @@ static void rp_rec_test(void)
     }
 
     rp_rec_head = rp_rec_tail = 0;
-    rp_rec_stop = rp_rec_wr_done = rp_rec_wr_err = 0;
+    rp_rec_stop = rp_rec_wr_err = 0;
+    /* v6 bug (803a66d60): wr_done was cleared here even in RAM-only mode, where
+     * no writer task exists, so the end-of-test wait spun for 60 s and the ring
+     * was never freed -> looked like ML died. Only clear it when a writer runs. */
+    rp_rec_wr_done = 1;
     rp_rec_written_bytes = rp_rec_write_ms = 0;
     if (rp_rec_file)
     {
@@ -1040,7 +1045,11 @@ static void rp_rec_test(void)
 
     rp_trail("capture done: %d frames, %d missed, %d ring-full, %d ms", captured, missed, ring_full, t_cap);
     rp_rec_stop = 1;
-    for (int t = 0; t < 600 && !rp_rec_wr_done; t++) msleep(100);
+    for (int t = 0; t < 300 && !rp_rec_wr_done; t++)
+    {
+        if ((t % 20) == 19) rp_trail("waiting for writer: %d/%d written", rp_rec_tail, rp_rec_head);
+        msleep(100);
+    }
     rp_trail("writer %s, %d frames written", rp_rec_wr_done ? "done" : "STUCK", rp_rec_tail);
     int t_total = get_ms_clock() - t_start;
 
@@ -1052,7 +1061,7 @@ static void rp_rec_test(void)
                t_cap ? (int)canon_frames * 100000 / t_cap : 0,
                t_cap ? captured * 100000 / t_cap : 0,
                captured ? copy_ms / captured : 0, max_copy);
-    my_fprintf(f, "rec: wrote %d frames (%u B) in %d ms of writing = %d KB/s, total %d ms, writer %s%s\n",
+    my_fprintf(f, "rec: wrote %d frames (%d B) in %d ms of writing = %d KB/s, total %d ms, writer %s%s\n",
                rp_rec_tail, rp_rec_written_bytes, rp_rec_write_ms, wkbs, t_total,
                rp_rec_wr_done ? "done" : "STUCK", rp_rec_wr_err ? " WRITE ERROR" : "");
     NotifyBox(10000, "REC: %d/%d frames, %d missed, %d.%02d fps, card %d KB/s%s",
@@ -1078,6 +1087,36 @@ out:
     rp_busy = 0;
 }
 
+/* card write benchmark: 16 x 1 MB from a fio_malloc buffer, then delete */
+static void rp_card_speed(void)
+{
+    if (rp_busy) return;
+    rp_busy = 1;
+    rp_trail("=== card speed test");
+    void *b = fio_malloc(RP_CHUNK_1M);
+    FILE *t = 0;
+    int ok = 0, t0 = 0, t1 = 0;
+    if (!b) { rp_trail("no memory"); goto out; }
+    memset(b, 0x5A, RP_CHUNK_1M);
+    t = FIO_CreateFile("ML/LOGS/SPEED.TMP");
+    if (!t) { rp_trail("create failed"); goto out; }
+    t0 = get_ms_clock();
+    for (ok = 0; ok < 16; ok++)
+        if (FIO_WriteFile(t, b, RP_CHUNK_1M) != RP_CHUNK_1M) break;
+    FIO_CloseFile(t);
+    t1 = get_ms_clock();
+    FIO_RemoveFile("ML/LOGS/SPEED.TMP");
+    rp_trail("card write: %d MB in %d ms = %d KB/s", ok, t1 - t0, (t1 > t0) ? ok * 1024 * 1000 / (t1 - t0) : 0);
+    NotifyBox(5000, "Card: %d KB/s", (t1 > t0) ? ok * 1024 * 1000 / (t1 - t0) : 0);
+out:
+    if (b) fio_free(b);
+    rp_busy = 0;
+}
+
+/* which Canon dialog backs the ML menu in LiveView (see consts.h);
+ * persisted so it can be set once even if the menu keeps closing */
+CONFIG_INT("m50.menu.dlg", m50_menu_dlg, 0);
+
 static struct menu_entry rp_menu[] = {
     {
         .name   = "M50 RAW probe",
@@ -1086,6 +1125,21 @@ static struct menu_entry rp_menu[] = {
         .help2  = "Writes ML/LOGS/RAWPRB.LOG. Read-only RAM probing.",
         .submenu_width = 710,
         .children = (struct menu_entry[]) {
+            {
+                .name   = "ML menu backing (test)",
+                .priv   = &m50_menu_dlg,
+                .max    = 2,
+                .choices = CHOICES("LV dialog 0x63", "Canon menu", "Play mode"),
+                .help   = "Canon screen kept behind the ML menu in LiveView.",
+                .help2  = "Try if the ML menu closes by itself. Saved; reboot after.",
+            },
+            {
+                .name   = "Card write speed test",
+                .priv   = rp_card_speed,
+                .select = run_in_separate_task,
+                .icon_type = IT_ACTION,
+                .help   = "Writes 16 MB to ML/LOGS, logs MB/s to RECTRAIL.LOG.",
+            },
             {
                 .name   = "Also enable LV raw stream",
                 .priv   = &rp_enable_lv_raw,

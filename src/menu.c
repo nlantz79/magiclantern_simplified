@@ -205,6 +205,44 @@ static int g_submenu_width = 0;
 //~ #define g_submenu_width 720
 static int redraw_flood_stop = 0;
 
+#ifdef CONFIG_M50
+/* Nick's fork: find out what closes the ML menu on M50 after ~4 s.
+ * Events are queued in RAM (cheap, safe from GUI task) and flushed to
+ * ML/LOGS/MENUEVT.LOG (open/append/close) from the menu task. */
+#define MEVT_N 64
+static struct { int t; char kind; int a, b, c; } mevt[MEVT_N];
+static volatile int mevt_head = 0, mevt_tail = 0, mevt_dropped = 0;
+static volatile int menu_close_reason = 0;
+static void mevt_log(char kind, int a, int b, int c)
+{
+    int h = mevt_head;
+    if (h - mevt_tail >= MEVT_N) { mevt_dropped++; return; }
+    int i = h % MEVT_N;
+    mevt[i].t = get_ms_clock(); mevt[i].kind = kind;
+    mevt[i].a = a; mevt[i].b = b; mevt[i].c = c;
+    mevt_head = h + 1;
+}
+static void mevt_flush(void)
+{
+    if (mevt_tail == mevt_head) return;
+    FILE *f = FIO_CreateFileOrAppend("ML/LOGS/MENUEVT.LOG");
+    if (!f) { mevt_tail = mevt_head; return; }
+    while (mevt_tail != mevt_head)
+    {
+        int i = mevt_tail % MEVT_N;
+        my_fprintf(f, "%d %c %X %X %X\n", mevt[i].t, mevt[i].kind, mevt[i].a, mevt[i].b, mevt[i].c);
+        mevt_tail++;
+    }
+    if (mevt_dropped) { my_fprintf(f, "dropped %d\n", mevt_dropped); mevt_dropped = 0; }
+    FIO_CloseFile(f);
+}
+#define MENU_CLOSE_REASON(r) menu_close_reason = (r)
+#else
+#define MENU_CLOSE_REASON(r)
+#define mevt_log(...)
+#define mevt_flush()
+#endif
+
 #define MENU_REDRAW 1
 
 static int hist_countdown = 3; // histogram is slow, so draw it less often
@@ -4920,6 +4958,7 @@ static int menu_ensure_canon_dialog()
     static int last_refresh = 0;
     if (lv && should_run_polling_action(2000, &last_refresh))
     {
+        mevt_log('P', CURRENT_GUI_MODE, GUIMODE_ML_MENU, gui_state);
         SetGUIRequestMode(GUIMODE_ML_MENU);
     }
 #endif
@@ -4963,6 +5002,7 @@ menu_redraw_task()
                 /* close menu on half-shutter */
                 /* (the event is not always caught by the key handler) */
                 DryosDebugMsg(0, 15, "halfshutter, skipping, menu_redraw_do");
+                MENU_CLOSE_REASON(1);
                 gui_stop_menu();
                 continue;
             }
@@ -4973,6 +5013,7 @@ menu_redraw_task()
             {
                 /* didn't work, close ML menu */
                 DryosDebugMsg(0, 15, "canon dialog, skipping, menu_redraw_do");
+                MENU_CLOSE_REASON(0x20000 | (CURRENT_GUI_MODE & 0xFFFF));
                 gui_stop_menu();
                 continue;
             }
@@ -5162,6 +5203,8 @@ int handle_ml_menu_touch(struct event * event)
 int
 handle_ml_menu_keys(struct event * event) 
 {
+    if (menu_shown)
+        mevt_log('K', event->param, event->arg, CURRENT_GUI_MODE);
     if (menu_shown || arrow_keys_shortcuts_active())
         handle_ml_menu_keyrepeat(event);
 
@@ -5238,6 +5281,7 @@ handle_ml_menu_keys(struct event * event)
             my_menu_dirty = 1;
             #else
             // close ML menu
+            MENU_CLOSE_REASON(4);
             give_semaphore(gui_sem);
             #endif
         }
@@ -5254,6 +5298,7 @@ handle_ml_menu_keys(struct event * event)
 
     case BGMT_PRESS_HALFSHUTTER: // If they press the shutter halfway
         //~ menu_close();
+        MENU_CLOSE_REASON(5);
         redraw_flood_stop = 1;
         give_semaphore(gui_sem);
         return 1;
@@ -5691,7 +5736,9 @@ static void menu_open()
     if (lv)
         menu_zebras_mirror_dirty = 1;
 
+    mevt_log('O', CURRENT_GUI_MODE, gui_state, lv);
     piggyback_canon_menu();
+    mevt_log('o', CURRENT_GUI_MODE, gui_state, lv);
     canon_gui_disable_front_buffer(0);
     if (lv && EXT_MONITOR_CONNECTED)
         clrscr();
@@ -5707,6 +5754,10 @@ static void menu_close()
     if (!menu_shown)
         return;
     menu_shown = false;
+#ifdef CONFIG_M50
+    mevt_log('C', menu_close_reason, CURRENT_GUI_MODE, gui_state);
+    menu_close_reason = 0;
+#endif
 
     customize_mode = 0;
     update_disp_mode_bits_from_params();
@@ -5775,6 +5826,18 @@ menu_task( void* unused )
                     (transparent_menu_magic_zoom ? 2000 : 500 );
 
         int rc = take_semaphore( gui_sem, dt );
+#ifdef CONFIG_M50
+        {
+            /* log GUI mode / state changes while the menu is open */
+            static int last_gm = -1, last_gs = -1;
+            if (menu_shown && (CURRENT_GUI_MODE != last_gm || gui_state != last_gs))
+            {
+                last_gm = CURRENT_GUI_MODE; last_gs = gui_state;
+                mevt_log('S', last_gm, last_gs, lv);
+            }
+            mevt_flush();
+        }
+#endif
 
         if( rc == 0 )
         {
@@ -5825,6 +5888,8 @@ menu_task( void* unused )
                     (!DISPLAY_IS_ON && CURRENT_GUI_MODE != GUIMODE_PLAY))
                 {
                     /* close ML menu */
+                    MENU_CLOSE_REASON(0x30000 | (sensor_cleaning ? 1 : 0) | (initial_mode != shooting_mode ? 2 : 0) |
+                                      (gui_state == GUISTATE_MENUDISP ? 4 : 0) | (!DISPLAY_IS_ON ? 8 : 0));
                     gui_stop_menu();
                     continue;
                 }
@@ -6360,6 +6425,7 @@ int handle_ml_menu_erase(struct event *event)
 
         if (gui_state == GUISTATE_IDLE || (gui_menu_shown() && !beta_should_warn()))
         {
+            if (gui_menu_shown()) MENU_CLOSE_REASON(0x70000 | (event->param & 0xFFFF));
             give_semaphore( gui_sem );
             return 0;
         }
@@ -7170,6 +7236,7 @@ static void task_without_powersave(struct cbr * cbr)
 
 void run_in_separate_task(void* routine, int argument)
 {
+    MENU_CLOSE_REASON(6);
     gui_stop_menu();
     if (!routine) return;
     

@@ -41,7 +41,12 @@
 // bindGUIEventFromGUICBR DNE on M50, however by educated guess from older generations:
 // In SetGUIRequestMode, look at what code calls NotifyGUIEvent(9, something)
 // skip RECORDING variant for now
-#define GUIMODE_ML_MENU (lv ? 0x63 : GUIMODE_MENU)
+/* Nick's fork: backing dialog selectable for menu-timeout testing,
+ * 0 = 0x63 (original), 1 = Canon menu, 2 = Play (raw_probe.c, m50.menu.dlg) */
+#ifndef __ASSEMBLER__
+extern int m50_menu_dlg;
+#endif
+#define GUIMODE_ML_MENU (lv ? (m50_menu_dlg == 1 ? GUIMODE_MENU : m50_menu_dlg == 2 ? GUIMODE_PLAY : 0x63) : GUIMODE_MENU)
 //#define GUIMODE_ML_MENU (RECORDING ? 0 : lv ? 0x63 : GUIMODE_MENU)
 
 
