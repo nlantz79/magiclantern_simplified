@@ -169,3 +169,14 @@ counters 0/0, EncBufNum (mgr+0x394/+0x398) 0/0 before and after.
 - Capture side: Mem1Path writes the RAW channel (EDMAC write ch 3) with PackUnpack (E054B99A at E080D40A, config RAM 0x127AC). DirectCapture (Mem1Direct) uses write ch 2. PackUnpack fields are bit depth and data type (Bilal: low bit RAW/YUV, "no visible effect"); no bit-order option is documented. LiveView raw is packed 14-bit MSB-first (pitch 3668 = 2096*14/8), and the encoder wants LSB-first 14-bit.
 - v32 adds two Debug menu items: "CRX trace Canon encode (arm)" and "(save)". Arm installs read-only 8-byte hooks at E083E60C and E083E6B0 (both start with push.w; mov; sub sp = 8 bytes). Each hook records up to 8 Canon encode requests: wrapper args, input address, codec context sizes, pack registers D0422124/D0422224, pack config 0x127AC, and 16 KB of the input buffer; then replays the original 3 instructions. Save writes ML/LOGS/CRXTRC.LOG + CRXINn.BIN and removes the hooks. Records and samples are fio_malloc'd.
 - To fit: RP_FT_MAX (RECFRM.CSV timing rows) 2000 -> 1936, freeing 1 KB of bss. _bss_end 0x16e300, same as v31.
+
+## probe36: variant 17 trace result (Canon's own CR3 encode input)
+- 6 records = 3 photos. Each photo: E083E6B0 first (input 51459400), then E083E60C (input 4E9A8400).
+- E083E60C input, decoded as plain little-endian LSB-first 14-bit, stride 6288*14/8 = 11004 B, matches rows 0-1 of the LibRaw-decoded CR3 (r = 0.966-0.968; residual +-13 from lossy C-RAW, CMP1 encType 3). Other bit orders do not match.
+- E083E6B0 with sel+8 = 0 encodes CR3 track 2, the 1624x1080 small-RAW preview (line 1632), also LSB-first 14-bit (row0-row2 corr 0.996 at stride 1632).
+- Pack registers during stills: ch2/ch3 = C0000021 (bit 20 = 0). LiveView config 0x127AC = {0,1,2,1,0}, word1 (0x127B0) = 1 -> bit 20. Hypothesis, untested: word1 = 0 makes LiveView ch 3 write LSB-first.
+
+## v33 (variant 18): CRX HW LSB-first test
+- Menu: Debug > M50 RAW probe > "CRX HW LSB-first test (exp.)". Needs "CRX probe: allow encoder" ON and LiveView.
+- Redirect ch 3 (2 buffers), log pack state, set 0x127B0 = 0 only if it is 1, wait 3 frames, park Canon on buffer 1, restore 0x127B0 (also at every exit), save ML/LOGS/CRXHWRAW.BIN, OB check both layouts, encode buffer 0 directly (no repack, no cache clean, v29 bypass), save CRXHWENC.BIN / CRXHWLO / CRXHWHI. Log CRXPRB.LOG.
+- bss: rp_ft (RECFRM.CSV timing, 2000 rows) moved to the heap. _bss_end 0x16e300.

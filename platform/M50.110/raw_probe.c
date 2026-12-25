@@ -884,8 +884,9 @@ PROP_HANDLER(PROP_HALF_SHUTTER)
 
 /* per-frame timing, dumped to ML/LOGS/RECFRM.CSV after a run (tearing study) */
 // v32: 1936 (was 2000) frees 1 KB of bss so the trace build still fits before the MMU space
-#define RP_FT_MAX 1936
-static struct { uint32_t ctr, t_us, copy_us, ctr_after; } rp_ft[RP_FT_MAX];
+#define RP_FT_MAX 2000
+// v33: moved to the heap (allocated once) to free ~31 KB of bss for the new test
+static struct { uint32_t ctr, t_us, copy_us, ctr_after; } *rp_ft;
 
 static int rp_res_dims(struct rp_geom *g, int res, int *cw, int *ch)
 {
@@ -1858,6 +1859,7 @@ static void rp_rec_test(void)
         NotifyBox(2000, "REC test: recording %d frames (half-shutter stops)", nframes);
     uint32_t file_bytes = 0;
     int captured = 0, missed = 0, ring_full = 0, copy_ms = 0, max_copy = 0, torn = 0, ovf_stop = 0;
+    if (!rp_ft) rp_ft = fio_malloc(RP_FT_MAX * sizeof(*rp_ft));
     const char *stop_why = 0;
     int last_note = 0;
     uint32_t last = rp_ctr(), first_ctr = 0, last_k = 0;
@@ -1913,7 +1915,7 @@ static void rp_rec_test(void)
             v->panPosY = cy;
             v->frameSpace = RP_ZC_HDR - sizeof(*v);
             rp_zc_q[i] = done;
-            if (captured < RP_FT_MAX)
+            if (rp_ft && captured < RP_FT_MAX)
             {
                 rp_ft[captured].ctr = c;
                 rp_ft[captured].t_us = (uint32_t)(u_seen - us0);
@@ -2037,7 +2039,7 @@ static void rp_rec_test(void)
         int dt = get_ms_clock() - t0;
         uint32_t c_after = rp_ctr();
         if (c_after != c && !rp_rd_active) torn++;  /* a new frame started during the copy (redirect: harmless) */
-        if (captured < RP_FT_MAX)
+        if (rp_ft && captured < RP_FT_MAX)
         {
             rp_ft[captured].ctr = c;
             rp_ft[captured].t_us = (uint32_t)(u_seen - us0);
@@ -2111,7 +2113,7 @@ static void rp_rec_test(void)
         {
             static char cb[4096];
             int n = snprintf(cb, sizeof(cb), "idx,ctr,t_us,copy_us,ctr_after\n");
-            for (int j = 0; j < MIN(captured, RP_FT_MAX); j++)
+            for (int j = 0; rp_ft && j < MIN(captured, RP_FT_MAX); j++)
             {
                 n += snprintf(cb + n, sizeof(cb) - n, "%d,%d,%d,%d,%d\n", j, rp_ft[j].ctr - first_ctr,
                               rp_ft[j].t_us, rp_ft[j].copy_us, rp_ft[j].ctr_after - first_ctr);
@@ -3312,6 +3314,224 @@ static void ct_save(void)
     rp_busy = 0;
 }
 
+
+/* ---- v33 (variant 18): does Canon's raw EDMAC write LSB-first 14-bit when pack word1 (0x127B0) is 0? ----
+ * probe36 (variant 17 trace): Canon's own stills CR3 encode input is a plain LSB-first 14-bit bitstream, and the
+ * stills pack registers read C0000021 (bit 20 = 0). LiveView's pack config 0x127AC = {0,1,2,1,0}; word1 (0x127B0) = 1
+ * goes to bit 20 (E054B912: word1 << 20). Hypothesis: word1 = 0 makes LiveView ch 3 write LSB-first 14-bit.
+ * Test: redirect ch 3 (as v31), set 0x127B0 = 0, wait 3 frames, freeze one frame in buffer 0, restore 0x127B0 at once
+ * (also on every error path), save the frame, decode its optical black both ways, and encode it with no CPU repack
+ * and no cache clean (v29 RscMgr bypass). */
+#define HW_PACK_W1 0x127B0
+static int hw_w1_changed;
+static uint32_t hw_w1_orig;
+
+static void hw_w1_restore(void)
+{
+    if (!hw_w1_changed) return;
+    MEM(UNCACHEABLE(HW_PACK_W1)) = hw_w1_orig;
+    hw_w1_changed = 0;
+    cx_log("pack word1 127B0 restored to %d (now %d), pack ch3 %08X", hw_w1_orig, MEM(UNCACHEABLE(HW_PACK_W1)), MEM(0xD0422224));
+}
+
+static uint32_t hw_getbits(uint32_t base, uint32_t bit, int n, int lsb)
+{
+    uint32_t v = 0;
+    for (int k = 0; k < n; k++, bit++)
+    {
+        uint32_t b;
+        if (lsb) b = (MEM(base + (bit >> 3)) >> (bit & 7)) & 1;                 /* plain little-endian LSB-first stream */
+        else
+        {   /* Canon LiveView raw_pixblock: MSB-first inside little-endian 16-bit words */
+            uint32_t byte = (bit >> 4) * 2 + 1 - ((bit >> 3) & 1);
+            b = (MEM(base + byte) >> (7 - (bit & 7))) & 1;
+        }
+        if (lsb) v |= b << k;                                                    /* LSB-first stream: first bit is the pixel's LSB */
+        else v = (v << 1) | b;                                                   /* MSB-first stream: first bit is the pixel's MSB */
+    }
+    return v;
+}
+
+/* optical black stats of one frame decoded as LSB-first (lsb=1) or Canon LiveView layout (lsb=0) */
+static void hw_ob_stats(uint32_t base, uint32_t pitch, int lsb, int *mean, int *dev)
+{
+    int n = 0, sum = 0, d = 0;
+    for (int y = 8; y < 32; y += 2)
+        for (int x = 8; x < 80; x += 4) { sum += hw_getbits(base + y * pitch, x * 14, 14, lsb); n++; }
+    *mean = n ? sum / n : -1;
+    for (int y = 8; y < 32; y += 2)
+        for (int x = 8; x < 80; x += 4) { int e = (int)hw_getbits(base + y * pitch, x * 14, 14, lsb) - *mean; d += e < 0 ? -e : e; }
+    *dev = n ? d / n : -1;
+}
+
+static void cx_hw_lsb_test(void)
+{
+    if (rp_busy) return;
+    rp_busy = 1;
+    uint32_t t0 = get_ms_clock();
+    cx_log("==== v33 CRX HW LSB-first test (pack word1 127B0 -> 0, no CPU repack), build %s, lv=%d movie=%d allow=%d", build_version, lv, is_movie_mode(), cx_allow);
+    FILE *f = 0;
+    int raw_started = 0, rd_started = 0, leak = 0, flag_touched = 0;
+    uint32_t mgr = 0;
+    void *ob_lo = 0, *ob_hi = 0;
+    int ob_used = 0;
+    char res[140] = "BUG: exited without a reason (see CRXPRB.LOG)";
+    hw_w1_changed = 0;
+
+    if (!cx_allow) { snprintf(res, sizeof(res), "switch 'CRX probe: allow encoder' ON first"); goto out; }
+    if (RECORDING) { snprintf(res, sizeof(res), "stop recording first"); goto out; }
+    if (ct_on) { snprintf(res, sizeof(res), "save the Canon encode trace first"); goto out; }
+    if (!cx_check(&mgr)) { snprintf(res, sizeof(res), "candidates not confirmed, encoder NOT called"); goto out; }
+    if (!rp_need_lv()) { snprintf(res, sizeof(res), "enter LiveView first"); goto out; }
+
+    f = rp_open_log();
+    {   int was = rp_enable_lv_raw; rp_enable_lv_raw = 1; rp_lv_raw_start(f); rp_enable_lv_raw = was; raw_started = 1; }
+
+    struct rp_geom g; rp_get_geom(&g);
+    cx_log("geometry %dx%d buf %08X pitch %d valid %d", g.w, g.h, g.buf, g.pitch, g.valid);
+    if (!g.valid || g.w > 4095 || (g.w & 7) || (g.h & 1) || g.pitch != g.w * 14 / 8)
+    { snprintf(res, sizeof(res), "geometry %dx%d not allowed in this probe", g.w, g.h); goto out; }
+    uint32_t w = g.w, h = g.h, pitch = g.pitch, rawbytes = pitch * h;
+
+    rp_rec_zc_run = 0; rp_rd_n = 2;
+    if (!rp_rd_start(f, &g)) { snprintf(res, sizeof(res), "raw redirect not confirmed, nothing changed"); goto out; }
+    rd_started = 1;
+    msleep(250);
+    uint32_t b0 = rp_rd_buf[0], b1 = rp_rd_buf[1];
+
+    /* reference: optical black of the normal LiveView frame (Canon layout) */
+    int m_msb, d_msb, m_lsb, d_lsb;
+    hw_ob_stats(b0, pitch, 0, &m_msb, &d_msb);
+    hw_ob_stats(b0, pitch, 1, &m_lsb, &d_lsb);
+    cx_log("before: OB as Canon LV layout mean %d dev %d | as LSB-first mean %d dev %d", m_msb, d_msb, m_lsb, d_lsb);
+    int ref_black = m_msb;
+
+    hw_w1_orig = MEM(UNCACHEABLE(HW_PACK_W1));
+    cx_log("before: pack word1 127B0 = %d, bit depth word 127B4 = %d, cfg127AC %08X %08X %08X %08X %08X, pack ch2 %08X ch3 %08X",
+           hw_w1_orig, MEM(UNCACHEABLE(0x127B4)), MEM(0x127AC), MEM(0x127B0), MEM(0x127B4), MEM(0x127B8), MEM(0x127BC),
+           MEM(0xD0422124), MEM(0xD0422224));
+    if (hw_w1_orig != 1) { snprintf(res, sizeof(res), "pack word1 127B0 is %d, not 1: nothing changed", hw_w1_orig); goto out; }
+
+    hw_w1_changed = 1;
+    MEM(UNCACHEABLE(HW_PACK_W1)) = 0;
+    uint32_t c0 = rp_ctr(); int tw = get_ms_clock();
+    while (rp_ctr() - c0 < 3 && get_ms_clock() - tw < 1000) msleep(2);
+    uint32_t passed = rp_ctr() - c0;
+    cx_log("during: pack word1 127B0 = %d, %d frames passed, pack ch2 %08X ch3 %08X", MEM(UNCACHEABLE(HW_PACK_W1)), (int)passed,
+           MEM(0xD0422124), MEM(0xD0422224));
+
+    /* freeze buffer 0: send the next frames to buffer 1 */
+    int sw = rp_rd_switch(1);
+    msleep(120);
+    hw_w1_restore();
+    msleep(150);
+    cx_log("after: pack word1 127B0 = %d, pack ch2 %08X ch3 %08X, switch to buffer 1 %s", MEM(UNCACHEABLE(HW_PACK_W1)),
+           MEM(0xD0422124), MEM(0xD0422224), sw ? "ok" : "FAILED");
+    if (!sw) { snprintf(res, sizeof(res), "could not park Canon on buffer 1"); goto out; }
+    if (passed < 2) { snprintf(res, sizeof(res), "only %d frames while word1=0", (int)passed); goto out; }
+
+    uint32_t s1 = cx_sum(b0, pitch, h); msleep(100);
+    uint32_t s2 = cx_sum(b0, pitch, h);
+    int frozen = s1 == s2 && s1 != 0;
+    cx_log("buffer 0 %08X sums %08X %08X -> %s, first words %08X %08X %08X %08X", b0, s1, s2, frozen ? "FROZEN" : "still changing",
+           MEM(b0), MEM(b0 + 4), MEM(b0 + 8), MEM(b0 + 12));
+    if (!frozen) { snprintf(res, sizeof(res), "frame not frozen, nothing encoded"); goto out; }
+
+    {
+        FILE *o = FIO_CreateFile("ML/LOGS/CRXHWRAW.BIN");
+        if (o) { int wr = FIO_WriteFile(o, (void *)b0, rawbytes); cx_log("wrote ML/LOGS/CRXHWRAW.BIN (frame captured with word1=0): %d of %d", wr, rawbytes); FIO_CloseFile(o); }
+    }
+    hw_ob_stats(b0, pitch, 0, &m_msb, &d_msb);
+    hw_ob_stats(b0, pitch, 1, &m_lsb, &d_lsb);
+    int lsb_ok = ABS(m_lsb - ref_black) <= 40 && d_lsb <= 40;
+    int msb_ok = ABS(m_msb - ref_black) <= 40 && d_msb <= 40;
+    const char *layout = lsb_ok && !msb_ok ? "LSB-first" : msb_ok && !lsb_ok ? "Canon LV layout" : lsb_ok ? "both plausible" : "neither";
+    cx_log("captured frame: OB reference %d | as LSB-first mean %d dev %d | as Canon LV layout mean %d dev %d -> %s",
+           ref_black, m_lsb, d_lsb, m_msb, d_msb, layout);
+    /* also check the live buffer 1 after restore: should be Canon layout again */
+    {
+        int a, b, c, d;
+        hw_ob_stats(b1, pitch, 0, &a, &b); hw_ob_stats(b1, pitch, 1, &c, &d);
+        cx_log("live buffer 1 after restore: OB as Canon LV layout mean %d dev %d | as LSB-first mean %d dev %d", a, b, c, d);
+    }
+
+    uint32_t fl0 = MEM(mgr + CX_F_INIT);
+    cx_log("encoder id 0 init flag before: %d, counters %d/%d", fl0, MEM(mgr + CX_F_CNT0), MEM(mgr + CX_F_CNT1));
+    if (fl0) { msleep(100); MEM(mgr + CX_F_INIT) = 0; cx_log("  cleared id 0 init flag (re-init with our size)"); }
+    flag_touched = 1;
+
+    cx_tab_dump(mgr, "before");
+    ob_lo = fio_malloc(CX_OUT_BYTES + 4096);
+    ob_hi = fio_malloc(CX_OUT_BYTES + 4096);
+    if (!ob_lo || !ob_hi)
+    {
+        cx_log("output regions: alloc failed (%08X %08X)", (uint32_t)ob_lo, (uint32_t)ob_hi);
+        if (ob_lo) fio_free(ob_lo);
+        if (ob_hi) fio_free(ob_hi);
+        ob_lo = ob_hi = 0;
+        snprintf(res, sizeof(res), "no memory for encoder output regions");
+        goto out;
+    }
+    uint32_t olo = ((uint32_t)UNCACHEABLE(ob_lo) + 4095) & ~4095u, ohi = ((uint32_t)UNCACHEABLE(ob_hi) + 4095) & ~4095u;
+    memset((void *)olo, 0, CX_OUT_BYTES);
+    memset((void *)ohi, 0, CX_OUT_BYTES);
+    cx_inj_lo = olo; cx_inj_hi = ohi; cx_inj_size = CX_OUT_BYTES;
+    cx_inj_hit = cx_inj_calls = 0;
+    int hr = cx_hook_install();
+    cx_log("output regions: lower %08X upper %08X size %08X (zeroed); CBR hook %s (%d)", olo, ohi, CX_OUT_BYTES, hr ? "FAILED" : "installed", hr);
+    if (hr) { snprintf(res, sizeof(res), "CBR hook not installed (%d)%s, encoder NOT called", hr, (hr & 0x800) ? " (pages used up: restart)" : ""); goto out; }
+    cx_inj_armed = 1;
+    ob_used = 1;
+
+    uint32_t desc[11] = { 0, w, h, 0, 0, 14, rp_rd_val(0), w, 0, 0, 0 };
+    uint32_t enc_ms = 0, total = 0;
+    char why[64] = "";
+    cx_log("encoding buffer 0 directly: no CPU repack, no cache clean");
+    int rr = cx_run(mgr, desc, "HW lsb?", &enc_ms);
+    cx_tab_dump(mgr, "after HW");
+    if (rr == 2) { snprintf(res, sizeof(res), "StartEncode failed"); goto out; }
+    if (rr == 1) { leak = 1; snprintf(res, sizeof(res), "TIMEOUT: no callback, restart the camera"); goto out; }
+    {
+        int cr = cx_collect(mgr, "HW lsb?", "ML/LOGS/CRXHWENC.BIN", "ML/LOGS/CRXHWLO.BIN", "ML/LOGS/CRXHWHI.BIN", w, h, pitch, desc[6], frozen, enc_ms, &total, why, sizeof(why));
+        uint32_t s4 = cx_sum(b0, pitch, h);
+        cx_log("frame unchanged after encode: %s", s4 == s1 ? "yes" : "NO");
+        if (cr) { snprintf(res, sizeof(res), "HW: %s", why[0] ? why : "collect failed"); leak = (cr == -1); goto out; }
+        uint32_t bpp100 = (uint32_t)((uint64_t)total * 800 / (w * h));
+        cx_log("HW: compressed %d B (%d.%02d bits/px), encode %d ms, layout guess %s; bit-exactness is checked offline from CRXHWENC.BIN vs CRXHWRAW.BIN",
+               total, bpp100 / 100, bpp100 % 100, enc_ms, layout);
+        snprintf(res, sizeof(res), "HW %s: %d.%02d bpp, enc %d ms - restart camera", layout, bpp100 / 100, bpp100 % 100, enc_ms);
+    }
+
+out:
+    hw_w1_restore();
+    cx_hook_remove();
+    if (!ob_used && ob_lo) { fio_free(ob_lo); fio_free(ob_hi); }
+    if (ob_used) cx_log("encoder output regions %08X / %08X kept allocated on purpose: restart the camera before taking photos", cx_inj_lo, cx_inj_hi);
+    if (flag_touched && mgr)
+    {
+        msleep(100);
+        if (!leak) { MEM(mgr + CX_F_INIT) = 0; cx_log("encoder id 0 config released (init flag cleared for Canon's next encode)"); }
+        else cx_log("encoder in unknown state: init flag left alone, restart the camera");
+    }
+    if (rd_started)
+    {
+        if (leak)
+        {
+            MEM(rp_rd_addr) = rp_rd_orig;
+            rp_rd_wait_dest(rp_rd_orig, 500);
+            rp_rd_active = 0;
+            for (int i = 0; i < RP_RD_MAXBUF; i++) rp_rd_mem[i] = 0;
+            cx_log("redirect restored, buffers leaked on purpose");
+        }
+        else rp_rd_stop(f);
+    }
+    if (raw_started) rp_lv_raw_stop(f);
+    if (f) FIO_CloseFile(f);
+    cx_log("done in %d ms: %s (pack word1 127B0 = %d)", get_ms_clock() - t0, res, MEM(UNCACHEABLE(HW_PACK_W1)));
+    NotifyBox(6000, "CRX HW test: %s", res);
+    rp_busy = 0;
+}
+
 #endif /* M50_WITH_CRX */
 
 static MENU_UPDATE_FUNC(rp_mp_menu_update)
@@ -3540,6 +3760,14 @@ static struct menu_entry rp_menu[] = {
                 .icon_type = IT_ACTION,
                 .help   = "Read-only: records Canon's own CR3 encode requests (input",
                 .help2  = "address, size, pack settings, 16 KB of input). Then take RAW photos.",
+            },
+            {
+                .name   = "CRX HW LSB-first test (exp.)",
+                .priv   = cx_hw_lsb_test,
+                .select = run_in_separate_task,
+                .icon_type = IT_ACTION,
+                .help   = "LiveView: sets raw pack word 127B0 to 0 for 3 frames, freezes one",
+                .help2  = "frame, restores it, encodes with no CPU repack. Saves CRXHWRAW/CRXHWENC.",
             },
             {
                 .name   = "CRX trace Canon encode (save)",
