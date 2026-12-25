@@ -155,3 +155,9 @@ counters 0/0, EncBufNum (mgr+0x394/+0x398) 0/0 before and after.
 - Frames 0..11: 5.95 to 6.21 bpp, average 1,857,442 B = 6.09 bpp. Last frame CRXENC2.BIN vs CRXRAW2.BIN: 0 mismatches.
 - Per frame averages: copy-in 324 ms, repack 844 ms, copy-out 345 ms, encode 5 ms (3 ms typical; last frame 31 ms includes its logging). CPU 1513 ms/frame.
 - Cause of the CPU time: fio_malloc returns the uncacheable alias, so the "cached" work buffers were uncached. Next build (v30) uses the cacheable alias, a word-wise repack (bit-exact on the PC), and points the encoder at the repacked work buffer instead of copying it back.
+
+## v30 (15_CRX_v30_cached_e7c0fefdf, probe34): cached path
+- speed: memcpy uncached 263 ms, memcpy cached 65 ms, repack uncached 689 ms, repack cached fast 75 ms.
+- 12 frames averages: copy-in 65, repack 78, cache-clean 18, encode 4 ms; CPU 161 ms/frame. bpp 6.16-6.28, avg 6.21.
+- Encoder read the work buffer (addr 7B93E484): CRXENC2.BIN vs CRXRAW2.BIN, 0 mismatches. No new crash.
+- v31 (16): repack directly from the live frame, no copy-in. Expected CPU about 78+18 ms, still above 41 ms. Cached memcpy of 4.27 MB is already 65 ms, so a CPU format conversion cannot reach 24 fps at this size; the remaining path is hardware producing LSB-first 14-bit, which the 10/12-bit pack modes do not (they stay MSB-first).
