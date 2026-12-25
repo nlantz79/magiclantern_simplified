@@ -148,3 +148,10 @@ counters 0/0, EncBufNum (mgr+0x394/+0x398) 0/0 before and after.
 - What happened: frame A encoded cleanly (5.92 bpp, 1,807,148 B; Canon's log000.log shows hardware encode took 2.1 ms: `algsmgrEncStart` 90493.702 -> `ALGSMGR_EndEncode` 90495.810). Then frame 0 of the 12-frame loop called `ALGSMGR_StartEncode` a 2nd time; `algsmgrStartEncode` called `E0571970` (RscMgr) again while frame A's `Wait AlgsBUF` request was still pending in RscMgr. RscMgr asserted at `EC412/Resource/./SrmActionMemory.c:3324` (`0xE051F3E0`), crashing RscMgr (followed by `ImageController.c:905` in `CRASH01.LOG`), and frame 1 hung.
 - Frame 0 timings before the crash: copy-in 262 ms, repack 677 ms, copy-out 275 ms (1214 ms CPU), encode 2689 ms (2500 ms was our artificial RscMgr timeout!).
 - v29 fix: single 8-byte hook at `0xE024BCC8` inside `algsmgrStartEncode` (replacing `ldr r2,=E024B791; ldr r0,=E024B757; bl E0571970`). When armed, skips RscMgr completely and calls `_algsmgrAllocateResourceCompleteCBR(mgr, tab)` immediately with our two 4 MB regions, then resumes at `0xE024BCD0` (`take_semaphore`). Eliminates both the RscMgr double-request crash and the 2.5 s wait per frame. Drops the old CBR/trace hooks (+~3 KB .bss headroom under 0x130000; `_bss_end` 0x16e300).
+
+## v29 (14_CRX_v29_rscbypass_c63c124dc, probe33): 12-frame chain works
+- All 12 live frames encoded, no crash, no new CRASH log. log000.log on the card is still the earlier v28 crash (timestamp 12:05).
+- Frame A: 1,855,284 B, 6.08 bpp, encode call 15 ms. LibRaw decode vs CRXRAW.BIN: 0 mismatches of 2,439,744 pixels.
+- Frames 0..11: 5.95 to 6.21 bpp, average 1,857,442 B = 6.09 bpp. Last frame CRXENC2.BIN vs CRXRAW2.BIN: 0 mismatches.
+- Per frame averages: copy-in 324 ms, repack 844 ms, copy-out 345 ms, encode 5 ms (3 ms typical; last frame 31 ms includes its logging). CPU 1513 ms/frame.
+- Cause of the CPU time: fio_malloc returns the uncacheable alias, so the "cached" work buffers were uncached. Next build (v30) uses the cacheable alias, a word-wise repack (bit-exact on the PC), and points the encoder at the repacked work buffer instead of copying it back.

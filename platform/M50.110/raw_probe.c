@@ -2841,12 +2841,45 @@ static void cx_repack_to(uint32_t dst, uint32_t src, uint32_t pitch, uint32_t w,
     }
 }
 
+
+/* v30: same transform as cx_repack_to, but 32-bit loads/stores and meant to run on the cacheable alias.
+ * Verified bit-exact against cx_repack_to on probe33 CRXRAW.BIN (0 differing bytes). */
+static inline uint32_t cx_ld32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static inline void cx_st32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void cx_repack_fast(uint8_t *dst, const uint8_t *src, uint32_t pitch, uint32_t w, uint32_t h)
+{
+    for (uint32_t y = 0; y < h; y++)
+    {
+        const uint8_t *s = src + y * pitch;
+        uint8_t *d = dst + y * pitch;
+        for (uint32_t x = 0; x < w; x += 8, s += 14, d += 14)
+        {
+            uint32_t w0 = cx_ld32(s), w1 = cx_ld32(s + 4), w2 = cx_ld32(s + 8), w3 = cx_ld32(s + 12);
+            uint32_t a  = (w0 >> 2) & 0x3FFF;
+            uint32_t b  = ((w0 >> 20) & 0xFFF) | ((w0 & 0x3) << 12);
+            uint32_t c  = ((w1 >> 6) & 0x3FF) | (((w0 >> 16) & 0xF) << 10);
+            uint32_t dd = ((w1 >> 24) & 0xFF) | ((w1 & 0x3F) << 8);
+            uint32_t e  = ((w2 >> 10) & 0x3F) | (((w1 >> 16) & 0xFF) << 6);
+            uint32_t f  = ((w2 >> 28) & 0xF) | ((w2 & 0x3FF) << 4);
+            uint32_t g  = ((w3 >> 14) & 0x3) | (((w2 >> 16) & 0xFFF) << 2);
+            uint32_t hh = w3 & 0x3FFF;
+            uint64_t lo = (uint64_t)a | ((uint64_t)b << 14) | ((uint64_t)c << 28) | ((uint64_t)dd << 42) | ((uint64_t)e << 56);
+            uint64_t hi = (e >> 8) | ((uint64_t)f << 6) | ((uint64_t)g << 20) | ((uint64_t)hh << 34);
+            cx_st32(d, (uint32_t)lo);
+            cx_st32(d + 4, (uint32_t)(lo >> 32));
+            cx_st32(d + 8, (uint32_t)hi);
+            uint16_t t = (uint16_t)(hi >> 32);
+            memcpy(d + 12, &t, 2);
+        }
+    }
+}
+
 static void cx_encode_one(void)
 {
     if (rp_busy) return;
     rp_busy = 1;
     uint32_t t0 = get_ms_clock();
-    cx_log("==== v29 CRX encode (RscMgr bypass + 12-frame chain), build %s, lv=%d movie=%d allow=%d", build_version, lv, is_movie_mode(), cx_allow);
+    cx_log("==== v30 CRX encode (cached repack, encoder reads work buffer), build %s, lv=%d movie=%d allow=%d", build_version, lv, is_movie_mode(), cx_allow);
     FILE *f = 0;
     int raw_started = 0, rd_started = 0, leak = 0, flag_touched = 0;
     uint32_t mgr = 0;
@@ -2960,18 +2993,40 @@ static void cx_encode_one(void)
             {
                 uint32_t s_cp = 0, s_rp = 0, s_wb = 0, s_en = 0, s_sz = 0, s_all = 0;
                 int done = 0, stuck = 0;
+                uint32_t m1c = (uint32_t)CACHEABLE(m1), m2c = (uint32_t)CACHEABLE(m2);
+                uint32_t b1c = (uint32_t)CACHEABLE(b1);
+                uint32_t desc_saved = desc[6];
+                /* encoder address uses the same alias rule as the redirect buffers */
+                uint32_t m2_enc = (rp_rd_orig & 0x40000000) ? (uint32_t)UNCACHEABLE(m2) : m2c;
+                {   /* one-shot speed comparison on the live Canon-layout frame */
+                    uint32_t t0b = get_ms_clock();
+                    memcpy(m1, (void *)b1, rawbytes);
+                    uint32_t t1b = get_ms_clock();
+                    rp_dcache_clean_inv(b1c, rawbytes);
+                    memcpy((void *)m1c, (void *)b1c, rawbytes);
+                    uint32_t t2b = get_ms_clock();
+                    cx_repack_to((uint32_t)m2, (uint32_t)m1, pitch, w, h);
+                    uint32_t t3b = get_ms_clock();
+                    cx_repack_fast((uint8_t *)m2c, (const uint8_t *)m1c, pitch, w, h);
+                    uint32_t t4b = get_ms_clock();
+                    cx_log("speed: memcpy uncached %d ms, memcpy cached %d ms, repack uncached %d ms, repack cached fast %d ms",
+                           (int)(t1b - t0b), (int)(t2b - t1b), (int)(t3b - t2b), (int)(t4b - t3b));
+                }
+                desc[6] = m2_enc;
                 uint32_t t_all = get_ms_clock();
                 for (int fi = 0; fi < NF; fi++)
                 {
                     uint32_t ta = get_ms_clock();
-                    memcpy(m1, (void *)b1, rawbytes);
+                    rp_dcache_clean_inv(b1c, rawbytes);
+                    memcpy((void *)m1c, (void *)b1c, rawbytes);
                     uint32_t tb = get_ms_clock();
-                    cx_repack_to((uint32_t)m2, (uint32_t)m1, pitch, w, h);
+                    cx_repack_fast((uint8_t *)m2c, (const uint8_t *)m1c, pitch, w, h);
                     uint32_t tc = get_ms_clock();
-                    memcpy((void *)b0, m2, rawbytes);
-                    uint32_t td = get_ms_clock();
+                    rp_dcache_clean_inv(m2c, rawbytes);     /* encoder DMA reads RAM, not the cache */
+                    uint32_t td = get_ms_clock();           /* copy-out replaced by cache clean; encoder reads m2 directly */
                     if (fi == NF - 1)
                     {
+                        rp_dcache_clean_inv(m1c, rawbytes);   /* m1 was written through the cacheable alias */
                         FILE *o = FIO_CreateFile("ML/LOGS/CRXRAW2.BIN");
                         if (o) { FIO_WriteFile(o, m1, rawbytes); FIO_CloseFile(o); }
                         cx_quiet = 0;
@@ -2985,16 +3040,17 @@ static void cx_encode_one(void)
                     cx_quiet = 0;
                     if (c2) { cx_log("frame %d: collect failed: %s", fi, wy); break; }
                     uint32_t te2 = get_ms_clock();
-                    cx_log("frame %d: copy-in %d ms, repack %d ms, copy-out %d ms, encode %d ms, %d B (%d.%02d bpp), frame total %d ms", fi,
+                    cx_log("frame %d: copy-in %d ms, repack %d ms, cache-clean %d ms, encode %d ms, %d B (%d.%02d bpp), frame total %d ms", fi,
                            (int)(tb - ta), (int)(tc - tb), (int)(td - tc), (int)em, tot, (int)((uint64_t)tot * 800 / (w * h) / 100), (int)((uint64_t)tot * 800 / (w * h) % 100), (int)(te2 - ta));
                     s_cp += tb - ta; s_rp += tc - tb; s_wb += td - tc; s_en += em; s_sz += tot; s_all += te2 - ta; done++;
                 }
+                desc[6] = desc_saved;
                 cx_quiet = 0;
                 uint32_t wall = get_ms_clock() - t_all;
                 if (done)
                 {
                     uint32_t avg = s_sz / done, bpa = (uint32_t)((uint64_t)avg * 800 / (w * h));
-                    cx_log("multi-frame: %d frames in %d ms wall; averages: copy-in %d, repack %d, copy-out %d, encode %d ms, frame %d ms; %d B = %d.%02d bpp",
+                    cx_log("multi-frame: %d frames in %d ms wall; averages: copy-in %d, repack %d, cache-clean %d, encode %d ms, frame %d ms; %d B = %d.%02d bpp",
                            done, wall, s_cp / done, s_rp / done, s_wb / done, s_en / done, s_all / done, avg, bpa / 100, bpa % 100);
                     snprintf(res + strlen(res), sizeof(res) - strlen(res), "; %d frames: encode %d ms, cpu %d ms/frame, avg %d.%02d bpp",
                              done, s_en / done, (s_cp + s_rp + s_wb) / done, bpa / 100, bpa % 100);
