@@ -883,7 +883,8 @@ PROP_HANDLER(PROP_HALF_SHUTTER)
 }
 
 /* per-frame timing, dumped to ML/LOGS/RECFRM.CSV after a run (tearing study) */
-#define RP_FT_MAX 2000
+// v32: 1936 (was 2000) frees 1 KB of bss so the trace build still fits before the MMU space
+#define RP_FT_MAX 1936
 static struct { uint32_t ctr, t_us, copy_us, ctr_after; } rp_ft[RP_FT_MAX];
 
 static int rp_res_dims(struct rp_geom *g, int res, int *cw, int *ch)
@@ -3096,6 +3097,221 @@ out:
     rp_busy = 0;
 }
 
+/* ---- v32 (variant 17): read-only trace of Canon's own CRX encode requests (stills CR3) ----
+ * ROM facts (addresses only):
+ *   ALGSMGR_StartEncode E0795850 has exactly two callers, both in ImageCodecExec.c:
+ *     E083E60C (plain raw / CRAW, types 0,4,6,8) and E083E6B0 (DP raw, types 1,5,7,9).
+ *   Both build the 32-byte descriptor on the stack:
+ *     +0x00 type, +0x04 width, +0x08 height, +0x0C/+0x10 offsets, +0x14 bit depth (14),
+ *     +0x18 input address, +0x1C line (pixels).
+ *   Our probe calls E0795850 directly, so these two wrappers only ever see Canon's own requests.
+ * Each wrapper starts with 8 bytes on an instruction boundary (push.w; mov; sub sp), so an
+ * 8-byte function hook fits. The hook records and replays those 3 instructions unchanged.
+ * Nothing is written to files from the hook: records stay in RAM until "save". */
+#define CT_A_WRAP0   0xE083E60Cu
+#define CT_A_WRAP1   0xE083E6B0u
+#define CT_NREC      8
+#define CT_SAMPLE    16384
+#define CT_LOG       "ML/LOGS/CRXTRC.LOG"
+
+struct ct_rec
+{
+    uint32_t used, which, t, arg0, arg1, arg2;
+    uint32_t in_addr, sel4, sel8;
+    uint32_t ctx, cw, ch, cline, off0, off1;
+    uint32_t dpw, dph, dpline, dpoff0, dpoff1;
+    uint32_t pack_wr3, pack_wr2, pack_cfg[5];
+    uint32_t movie, lvf, smode, sample_len, sum;
+    uint32_t head[16];
+};
+static struct ct_rec *ct_recs;       /* CT_NREC records, fio_malloc (bss headroom is small) */
+static uint8_t *ct_samples;          /* CT_NREC * CT_SAMPLE, fio_malloc, never freed (hooks may still be live) */
+static volatile int ct_n, ct_armed;
+static int ct_on;
+static struct patch ct_patch[2];
+static uint8_t ct_code[2][8];
+
+void ct_note(uint32_t which, uint32_t a0, uint32_t a1, uint32_t a2)
+{
+    if (!ct_armed || !ct_recs) return;
+    int i = ct_n;
+    if (i >= CT_NREC) return;
+    ct_n = i + 1;
+    struct ct_rec *r = &ct_recs[i];
+    memset(r, 0, sizeof(*r));
+    r->used = 1; r->which = which; r->t = get_ms_clock();
+    r->arg0 = a0; r->arg1 = a1; r->arg2 = a2;
+    r->movie = is_movie_mode(); r->lvf = lv; r->smode = shooting_mode;
+    if (a0 >= 0x1000 && a0 < 0x80000000)
+    {
+        r->in_addr = MEM(a0);
+        r->sel4 = MEM(a0 + 4);
+        r->sel8 = MEM(a0 + 8);
+    }
+    uint32_t ctx = MEM(0xB424);
+    r->ctx = ctx;
+    if (ctx >= 0x1000 && ctx < 0xF0000000)
+    {
+        r->cw = MEM(ctx + 0x1B8); r->ch = MEM(ctx + 0x1BC); r->cline = MEM(ctx + 0x28);
+        r->off0 = MEM(ctx + 0x280); r->off1 = MEM(ctx + 0x284);
+        r->dpw = MEM(ctx + 0x2A0); r->dph = MEM(ctx + 0x2A4); r->dpline = MEM(ctx + 0x208);
+        r->dpoff0 = MEM(ctx + 0x368); r->dpoff1 = MEM(ctx + 0x36C);
+    }
+    r->pack_wr2 = MEM(0xD0422124);
+    r->pack_wr3 = MEM(0xD0422224);
+    for (int k = 0; k < 5; k++) r->pack_cfg[k] = MEM(0x127AC + 4 * k);
+
+    uint32_t a = r->in_addr;
+    if (a && a < 0xF0000000)
+    {
+        uint32_t c = (uint32_t)CACHEABLE(a);
+        rp_dcache_clean_inv(c, CT_SAMPLE);
+        for (int k = 0; k < 16; k++) r->head[k] = MEM(c + 4 * k);
+        uint32_t s = 0;
+        for (int k = 0; k < CT_SAMPLE; k += 4) s += MEM(c + k);
+        r->sum = s;
+        if (ct_samples)
+        {
+            memcpy(ct_samples + i * CT_SAMPLE, (void *)c, CT_SAMPLE);
+            r->sample_len = CT_SAMPLE;
+        }
+    }
+}
+
+void __attribute__((noinline, naked, aligned(4))) ct_hook0(void)
+{
+    asm volatile(
+        "push {r0, r1, r2, r3, r12, lr}\n"
+        "mov  r3, r2\n"
+        "mov  r2, r1\n"
+        "mov  r1, r0\n"
+        "movs r0, #0\n"
+        "ldr  r12, =ct_note\n"
+        "blx  r12\n"
+        "pop  {r0, r1, r2, r3, r12, lr}\n"
+        "push.w {r4, r5, r6, r7, r8, sb, sl, lr}\n"
+        "mov  sb, r2\n"
+        "sub  sp, #0x20\n"
+        "ldr  pc, =0xE083E615\n"
+        ".ltorg\n");
+}
+
+void __attribute__((noinline, naked, aligned(4))) ct_hook1(void)
+{
+    asm volatile(
+        "push {r0, r1, r2, r3, r12, lr}\n"
+        "mov  r3, r2\n"
+        "mov  r2, r1\n"
+        "mov  r1, r0\n"
+        "movs r0, #1\n"
+        "ldr  r12, =ct_note\n"
+        "blx  r12\n"
+        "pop  {r0, r1, r2, r3, r12, lr}\n"
+        "push.w {r4, r5, r6, r7, r8, sb, lr}\n"
+        "mov  r8, r2\n"
+        "sub  sp, #0x24\n"
+        "ldr  pc, =0xE083E6B9\n"
+        ".ltorg\n");
+}
+
+static void ct_arm(void)
+{
+    if (rp_busy) return;
+    rp_busy = 1;
+    cx_log("==== v32 Canon CRX encode trace (read-only), build %s, lv=%d movie=%d", build_version, lv, is_movie_mode());
+    if (ct_on) { cx_log("trace already armed, %d records so far", ct_n); NotifyBox(2000, "Trace already armed (%d records)", ct_n); rp_busy = 0; return; }
+    static const uint8_t want[2][8] = {
+        { 0x2d, 0xe9, 0xf0, 0x47, 0x91, 0x46, 0x88, 0xb0 },
+        { 0x2d, 0xe9, 0xf0, 0x43, 0x90, 0x46, 0x89, 0xb0 },
+    };
+    uint32_t addr[2] = { CT_A_WRAP0, CT_A_WRAP1 };
+    for (int i = 0; i < 2; i++)
+        if (memcmp((void *)addr[i], want[i], 8))
+        {
+            cx_log("wrapper %d at %08X: unexpected bytes, trace NOT armed", i, addr[i]);
+            NotifyBox(4000, "Trace: unexpected code at %08X, not armed", addr[i]);
+            rp_busy = 0; return;
+        }
+    if (!ct_recs) ct_recs = fio_malloc(CT_NREC * sizeof(struct ct_rec));
+    if (!ct_samples) ct_samples = fio_malloc(CT_NREC * CT_SAMPLE);
+    cx_log("record buffer %08X, sample buffer %08X", (uint32_t)ct_recs, (uint32_t)ct_samples);
+    if (!ct_recs) { NotifyBox(4000, "Trace: no memory for records"); rp_busy = 0; return; }
+    memset(ct_recs, 0, CT_NREC * sizeof(struct ct_rec));
+    ct_n = 0;
+    struct function_hook_patch fp[2] = {
+        { .patch_addr = CT_A_WRAP0, .orig_content = { 0x2d, 0xe9, 0xf0, 0x47, 0x91, 0x46, 0x88, 0xb0 },
+          .target_function_addr = (uint32_t)ct_hook0, .description = "ImageCodec StartEncode wrapper (raw/CRAW) trace" },
+        { .patch_addr = CT_A_WRAP1, .orig_content = { 0x2d, 0xe9, 0xf0, 0x43, 0x90, 0x46, 0x89, 0xb0 },
+          .target_function_addr = (uint32_t)ct_hook1, .description = "ImageCodec StartEncode wrapper (DP raw) trace" },
+    };
+    memset(ct_patch, 0, sizeof(ct_patch));
+    for (int i = 0; i < 2; i++)
+        if (convert_f_patch_to_patch(&fp[i], &ct_patch[i], ct_code[i]))
+        { cx_log("trace hook %d convert failed", i); NotifyBox(4000, "Trace hook convert failed"); rp_busy = 0; return; }
+    for (int i = 0; i < 2; i++)
+    {
+        int r = apply_patches(&ct_patch[i], 1);
+        cx_log("trace hook %d at %08X result %d", i, addr[i], r);
+        if (r != E_PATCH_OK)
+        {
+            while (--i >= 0) unpatch_memory(addr[i]);
+            NotifyBox(4000, "Trace hook failed (%d)%s", r, (r & 0x800) ? " pages used up: restart" : "");
+            rp_busy = 0; return;
+        }
+    }
+    ct_on = 1;
+    ct_armed = 1;
+    cx_log("trace armed: take RAW photos now, then run 'CRX trace Canon encode (save)'");
+    NotifyBox(4000, "Trace armed. Take 2-3 RAW photos, then save trace.");
+    rp_busy = 0;
+}
+
+static void ct_save(void)
+{
+    if (rp_busy) return;
+    rp_busy = 1;
+    ct_armed = 0;
+    msleep(200);
+    int n = ct_n;
+    if (n > CT_NREC) n = CT_NREC;
+    FILE *f = FIO_CreateFile(CT_LOG);
+    char buf[240];
+    #define CTW(...) do { if (f) { int l = snprintf(buf, sizeof(buf), __VA_ARGS__); FIO_WriteFile(f, buf, l); } } while (0)
+    CTW("v32 Canon CRX encode trace, build %s, armed=%d, records=%d\n", build_version, ct_on, n);
+    for (int i = 0; i < n; i++)
+    {
+        struct ct_rec *r = &ct_recs[i];
+        CTW("[%d] t=%d wrapper=%s args %08X %08X %08X movie=%d lv=%d shoot=%d\n", i, r->t,
+            r->which ? "E083E6B0 DP" : "E083E60C raw", r->arg0, r->arg1, r->arg2, r->movie, r->lvf, r->smode);
+        CTW("    input addr %08X sel+4 %d sel+8 %d\n", r->in_addr, r->sel4, r->sel8);
+        CTW("    ctx %08X raw: w %d h %d line %d off %d %d | dp: w %d h %d line %d off %d %d\n", r->ctx,
+            r->cw, r->ch, r->cline, r->off0, r->off1, r->dpw, r->dph, r->dpline, r->dpoff0, r->dpoff1);
+        CTW("    pack ch2 %08X ch3 %08X cfg127AC %08X %08X %08X %08X %08X\n", r->pack_wr2, r->pack_wr3,
+            r->pack_cfg[0], r->pack_cfg[1], r->pack_cfg[2], r->pack_cfg[3], r->pack_cfg[4]);
+        CTW("    sample %d B sum %08X head:", r->sample_len, r->sum);
+        for (int k = 0; k < 16; k++) CTW(" %08X", r->head[k]);
+        CTW("\n");
+        if (ct_samples && r->sample_len)
+        {
+            char nm[40];
+            snprintf(nm, sizeof(nm), "ML/LOGS/CRXIN%d.BIN", i);
+            FILE *o = FIO_CreateFile(nm);
+            if (o) { FIO_WriteFile(o, ct_samples + i * CT_SAMPLE, r->sample_len); FIO_CloseFile(o); }
+        }
+    }
+    if (f) FIO_CloseFile(f);
+    #undef CTW
+    if (ct_on)
+    {
+        unpatch_memory(CT_A_WRAP0);
+        unpatch_memory(CT_A_WRAP1);
+        ct_on = 0;
+    }
+    cx_log("trace saved: %d records -> ML/LOGS/CRXTRC.LOG, hooks removed", n);
+    NotifyBox(4000, "Trace saved: %d Canon encode calls", n);
+    rp_busy = 0;
+}
+
 #endif /* M50_WITH_CRX */
 
 static MENU_UPDATE_FUNC(rp_mp_menu_update)
@@ -3316,6 +3532,24 @@ static struct menu_entry rp_menu[] = {
                 .help2  = "save ML/LOGS/CRXENC.BIN + CRXRAW.BIN. Needs allow switch + LiveView.",
             },
 #endif
+#ifdef M50_WITH_CRX
+            {
+                .name   = "CRX trace Canon encode (arm)",
+                .priv   = ct_arm,
+                .select = run_in_separate_task,
+                .icon_type = IT_ACTION,
+                .help   = "Read-only: records Canon's own CR3 encode requests (input",
+                .help2  = "address, size, pack settings, 16 KB of input). Then take RAW photos.",
+            },
+            {
+                .name   = "CRX trace Canon encode (save)",
+                .priv   = ct_save,
+                .select = run_in_separate_task,
+                .icon_type = IT_ACTION,
+                .help   = "Writes ML/LOGS/CRXTRC.LOG and CRXINn.BIN, then removes the trace hooks.",
+                .help2  = "Copy the CR3 photos taken meanwhile too.",
+            },
+#endif
             {
                 .name   = "Dump Canon debug log",
                 .priv   = rp_dumpf,
@@ -3327,6 +3561,7 @@ static struct menu_entry rp_menu[] = {
         },
     },
 };
+
 
 static void raw_probe_init()
 {
