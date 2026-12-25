@@ -2879,7 +2879,7 @@ static void cx_encode_one(void)
     if (rp_busy) return;
     rp_busy = 1;
     uint32_t t0 = get_ms_clock();
-    cx_log("==== v30 CRX encode (cached repack, encoder reads work buffer), build %s, lv=%d movie=%d allow=%d", build_version, lv, is_movie_mode(), cx_allow);
+    cx_log("==== v31 CRX encode (repack straight from live frame), build %s, lv=%d movie=%d allow=%d", build_version, lv, is_movie_mode(), cx_allow);
     FILE *f = 0;
     int raw_started = 0, rd_started = 0, leak = 0, flag_touched = 0;
     uint32_t mgr = 0;
@@ -3017,10 +3017,15 @@ static void cx_encode_one(void)
                 for (int fi = 0; fi < NF; fi++)
                 {
                     uint32_t ta = get_ms_clock();
-                    rp_dcache_clean_inv(b1c, rawbytes);
-                    memcpy((void *)m1c, (void *)b1c, rawbytes);
+                    if (fi == NF - 1)
+                    {   /* keep the source frame for the offline check, outside the timed repack */
+                        rp_dcache_clean_inv(b1c, rawbytes);
+                        memcpy((void *)m1c, (void *)b1c, rawbytes);
+                        rp_dcache_clean_inv(m1c, rawbytes);
+                    }
                     uint32_t tb = get_ms_clock();
-                    cx_repack_fast((uint8_t *)m2c, (const uint8_t *)m1c, pitch, w, h);
+                    rp_dcache_clean_inv(b1c, rawbytes);
+                    cx_repack_fast((uint8_t *)m2c, (const uint8_t *)b1c, pitch, w, h);   /* v31: repack straight from the live frame */
                     uint32_t tc = get_ms_clock();
                     rp_dcache_clean_inv(m2c, rawbytes);     /* encoder DMA reads RAM, not the cache */
                     uint32_t td = get_ms_clock();           /* copy-out replaced by cache clean; encoder reads m2 directly */
@@ -3040,7 +3045,7 @@ static void cx_encode_one(void)
                     cx_quiet = 0;
                     if (c2) { cx_log("frame %d: collect failed: %s", fi, wy); break; }
                     uint32_t te2 = get_ms_clock();
-                    cx_log("frame %d: copy-in %d ms, repack %d ms, cache-clean %d ms, encode %d ms, %d B (%d.%02d bpp), frame total %d ms", fi,
+                    cx_log("frame %d: pre %d ms, repack-from-live %d ms, cache-clean %d ms, encode %d ms, %d B (%d.%02d bpp), frame total %d ms", fi,
                            (int)(tb - ta), (int)(tc - tb), (int)(td - tc), (int)em, tot, (int)((uint64_t)tot * 800 / (w * h) / 100), (int)((uint64_t)tot * 800 / (w * h) % 100), (int)(te2 - ta));
                     s_cp += tb - ta; s_rp += tc - tb; s_wb += td - tc; s_en += em; s_sz += tot; s_all += te2 - ta; done++;
                 }
@@ -3050,7 +3055,7 @@ static void cx_encode_one(void)
                 if (done)
                 {
                     uint32_t avg = s_sz / done, bpa = (uint32_t)((uint64_t)avg * 800 / (w * h));
-                    cx_log("multi-frame: %d frames in %d ms wall; averages: copy-in %d, repack %d, cache-clean %d, encode %d ms, frame %d ms; %d B = %d.%02d bpp",
+                    cx_log("multi-frame: %d frames in %d ms wall; averages: pre %d, repack-from-live %d, cache-clean %d, encode %d ms, frame %d ms; %d B = %d.%02d bpp",
                            done, wall, s_cp / done, s_rp / done, s_wb / done, s_en / done, s_all / done, avg, bpa / 100, bpa % 100);
                     snprintf(res + strlen(res), sizeof(res) - strlen(res), "; %d frames: encode %d ms, cpu %d ms/frame, avg %d.%02d bpp",
                              done, s_en / done, (s_cp + s_rp + s_wb) / done, bpa / 100, bpa % 100);
