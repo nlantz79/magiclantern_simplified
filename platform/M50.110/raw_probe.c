@@ -3532,6 +3532,425 @@ out:
     rp_busy = 0;
 }
 
+
+/* ---- v34 (variant 19): fast dual-core aligned repack + pipelined CRX encode benchmark ----
+ * Goal: get the full per-frame path (invalidate src + repack LV MSB-first 14-bit to LSB-first
+ * 14-bit + clean dst + CRX encode) under ~41 ms/frame (24 fps).
+ * Optimisations vs v31 (95 ms repack-from-live + 19 ms cache-clean + 4 ms encode):
+ *   1. Aligned 16-px (28 B = 7 uint32_t) Thumb-2 repack loop with pld prefetch, no 64-bit math.
+ *   2. Separate invalidate-only (DCIMVAC, c7,c6,1) on src and clean-only (DCCMVAC, c7,c10,1) on dst.
+ *   3. Dual-core (cpu0 + cpu1 via task_create_ex): frame split on a multiple of 8 rows so the
+ *      split byte offset (half_y * 3668) is 32-byte aligned (zero false sharing).
+ *   4. Pipelined double-buffered encode: CRX hardware encodes frame N while cpu0+cpu1 repack N+1.
+ *   5. Benchmarks both full 2096x1164 and 2096x900 (y_off=132, RGGB-preserving crop). */
+extern uint32_t is_cpu1_ready;
+
+static void rp_dcache_inv(uint32_t start, uint32_t len)
+{
+    uint32_t a = start & ~31u, end = start + len;
+    for (; a < end; a += 32)
+        asm volatile("mcr p15, 0, %0, c7, c6, 1" : : "r"(a) : "memory");
+    asm volatile("dsb" : : : "memory");
+}
+
+static void rp_dcache_clean(uint32_t start, uint32_t len)
+{
+    uint32_t a = start & ~31u, end = start + len;
+    for (; a < end; a += 32)
+        asm volatile("mcr p15, 0, %0, c7, c10, 1" : : "r"(a) : "memory");
+    asm volatile("dsb" : : : "memory");
+}
+
+__attribute__((optimize("O3")))
+static void cx_repack_v34(uint8_t * restrict dst, const uint8_t * restrict src, uint32_t pitch, uint32_t w, uint32_t h)
+{
+    uint32_t blocks = w >> 4;
+    for (uint32_t y = 0; y < h; y++)
+    {
+        const uint32_t * restrict s = (const uint32_t *)(src + y * pitch);
+        uint32_t * restrict d = (uint32_t *)(dst + y * pitch);
+        const uint32_t *end = s + blocks * 7;
+        for (; s != end; s += 7, d += 7)
+        {
+            __builtin_prefetch(s + 32, 0, 0);
+            uint32_t w0 = s[0], w1 = s[1];
+            uint32_t c  = ((w1 >> 6) & 0x3FFu) | (((w0 >> 16) & 0xFu) << 10);
+            d[0] = ((w0 >> 2) & 0x3FFFu)
+                 | ((((w0 >> 20) & 0xFFFu) | ((w0 & 0x3u) << 12)) << 14)
+                 | (c << 28);
+            uint32_t w2 = s[2];
+            uint32_t e  = ((w2 >> 10) & 0x3Fu) | (((w1 >> 16) & 0xFFu) << 6);
+            d[1] = (c >> 4)
+                 | ((((w1 >> 24) & 0xFFu) | ((w1 & 0x3Fu) << 8)) << 10)
+                 | (e << 24);
+            uint32_t w3 = s[3];
+            uint32_t g  = ((w3 >> 14) & 0x3u) | (((w2 >> 16) & 0xFFFu) << 2);
+            d[2] = (e >> 8)
+                 | ((((w2 >> 28) & 0xFu) | ((w2 & 0x3FFu) << 4)) << 6)
+                 | (g << 20);
+            uint32_t a3 = (g >> 12) | ((w3 & 0x3FFFu) << 2);
+
+            uint32_t w4 = s[4];
+            uint32_t u0 = (w3 >> 16) | (w4 << 16);
+            uint32_t w5 = s[5];
+            uint32_t u1 = (w4 >> 16) | (w5 << 16);
+            uint32_t c2 = ((u1 >> 6) & 0x3FFu) | (((u0 >> 16) & 0xFu) << 10);
+            uint32_t b0 = ((u0 >> 2) & 0x3FFFu)
+                        | ((((u0 >> 20) & 0xFFFu) | ((u0 & 0x3u) << 12)) << 14)
+                        | (c2 << 28);
+            d[3] = a3 | (b0 << 16);
+            uint32_t w6 = s[6];
+            uint32_t u2 = (w5 >> 16) | (w6 << 16);
+            uint32_t e2 = ((u2 >> 10) & 0x3Fu) | (((u1 >> 16) & 0xFFu) << 6);
+            uint32_t b1 = (c2 >> 4)
+                        | ((((u1 >> 24) & 0xFFu) | ((u1 & 0x3Fu) << 8)) << 10)
+                        | (e2 << 24);
+            d[4] = (b0 >> 16) | (b1 << 16);
+            uint32_t h6 = w6 >> 16;
+            uint32_t g2 = ((h6 >> 14) & 0x3u) | (((u2 >> 16) & 0xFFFu) << 2);
+            uint32_t b2 = (e2 >> 8)
+                        | ((((u2 >> 28) & 0xFu) | ((u2 & 0x3FFu) << 4)) << 6)
+                        | (g2 << 20);
+            d[5] = (b1 >> 16) | (b2 << 16);
+            uint32_t b3 = (g2 >> 12) | ((h6 & 0x3FFFu) << 2);
+            d[6] = (b2 >> 16) | (b3 << 16);
+        }
+    }
+}
+
+struct cx_w1_job
+{
+    struct semaphore *go, *done;
+    uint8_t *dst;
+    const uint8_t *src;
+    uint32_t pitch, w, h;
+    volatile int stop, ran, do_inv, do_cln;
+    volatile uint32_t t_inv, t_rep, t_cln;
+};
+
+static struct cx_w1_job cx_w1;
+
+static void cx_cpu1_worker(void *unused)
+{
+    (void)unused;
+    for (;;)
+    {
+        take_semaphore(cx_w1.go, 0);
+        if (cx_w1.stop) { give_semaphore(cx_w1.done); break; }
+        uint32_t bytes = cx_w1.h * cx_w1.pitch;
+        uint32_t t0 = get_ms_clock();
+        if (cx_w1.do_inv) rp_dcache_inv((uint32_t)cx_w1.src, bytes);
+        uint32_t t1 = get_ms_clock();
+        cx_repack_v34(cx_w1.dst, cx_w1.src, cx_w1.pitch, cx_w1.w, cx_w1.h);
+        uint32_t t2 = get_ms_clock();
+        if (cx_w1.do_cln) rp_dcache_clean((uint32_t)cx_w1.dst, bytes);
+        uint32_t t3 = get_ms_clock();
+        cx_w1.t_inv = t1 - t0; cx_w1.t_rep = t2 - t1; cx_w1.t_cln = t3 - t2;
+        cx_w1.ran++;
+        give_semaphore(cx_w1.done);
+    }
+}
+
+/* Repack one frame (optionally across cpu0 + cpu1). Returns 1 if dual-core succeeded, 0 if fell back to 1-core. */
+static int cx_repack_dual(uint8_t *dst, const uint8_t *src, uint32_t pitch, uint32_t w, uint32_t h,
+                          int use_cpu1, int do_inv, int do_cln, uint32_t *ms_inv, uint32_t *ms_rep, uint32_t *ms_cln)
+{
+    if (use_cpu1)
+    {
+        uint32_t hy = (h >> 1) & ~7u;   /* multiple of 8 rows => hy * 3668 is 32-byte aligned */
+        uint32_t off = hy * pitch;
+        cx_w1.dst = dst + off;
+        cx_w1.src = src + off;
+        cx_w1.pitch = pitch; cx_w1.w = w; cx_w1.h = h - hy;
+        cx_w1.do_inv = do_inv; cx_w1.do_cln = do_cln;
+        asm volatile("dmb" : : : "memory");
+        give_semaphore(cx_w1.go);
+
+        uint32_t t0 = get_ms_clock();
+        if (do_inv) rp_dcache_inv((uint32_t)src, off);
+        uint32_t t1 = get_ms_clock();
+        cx_repack_v34(dst, src, pitch, w, hy);
+        uint32_t t2 = get_ms_clock();
+        if (do_cln) rp_dcache_clean((uint32_t)dst, off);
+        uint32_t t3 = get_ms_clock();
+
+        int to = take_semaphore(cx_w1.done, 2000);
+        *ms_inv = t1 - t0; *ms_rep = t2 - t1; *ms_cln = t3 - t2;
+        if (!to) return 1;
+        cx_log("cpu1 worker timeout! falling back to 1-core");
+        return 0;
+    }
+    uint32_t bytes = h * pitch;
+    uint32_t t0 = get_ms_clock();
+    if (do_inv) rp_dcache_inv((uint32_t)src, bytes);
+    uint32_t t1 = get_ms_clock();
+    cx_repack_v34(dst, src, pitch, w, h);
+    uint32_t t2 = get_ms_clock();
+    if (do_cln) rp_dcache_clean((uint32_t)dst, bytes);
+    uint32_t t3 = get_ms_clock();
+    *ms_inv = t1 - t0; *ms_rep = t2 - t1; *ms_cln = t3 - t2;
+    return 0;
+}
+
+/* Run NF pipelined dual-core encodes of height `eh` (starting at row `y_off` of live buffer b1c). */
+static int cx_pipe_run(uint32_t mgr, uint32_t w, uint32_t eh, uint32_t pitch, uint32_t y_off,
+                       uint32_t b1c, uint8_t *m2c[2], uint32_t m2_enc[2], int *use_cpu1,
+                       const char *label, uint32_t *avg_ms_out, uint32_t *fps10_out, uint32_t *bpp100_out)
+{
+    const int NF = 12;
+    const uint8_t *src = (const uint8_t *)(b1c + y_off * pitch);
+    uint32_t desc[11] = { 0, w, eh, 0, 0, 14, m2_enc[0], w, 0, 0, 0 };
+    uint32_t s_inv = 0, s_rep = 0, s_cln = 0, s_wt = 0, s_sz = 0;
+    int done = 0;
+    uint32_t mi = 0, mr = 0, mc = 0;
+
+    /* Pre-fill frame 0 into slot 0 */
+    uint32_t t_wall0 = get_ms_clock();
+    if (*use_cpu1 && !cx_repack_dual(m2c[0], src, pitch, w, eh, 1, 1, 1, &mi, &mr, &mc)) *use_cpu1 = 0;
+    else if (!*use_cpu1) cx_repack_dual(m2c[0], src, pitch, w, eh, 0, 1, 1, &mi, &mr, &mc);
+    s_inv += mi; s_rep += mr; s_cln += mc;
+
+    cx_quiet = 1;
+    for (int fi = 0; fi < NF; fi++)
+    {
+        int cur = fi & 1, nxt = cur ^ 1;
+        desc[6] = m2_enc[cur];
+        while (take_semaphore(cx_sem, 1) == 0) {}
+        cx_cb_n = 0; cx_cb_a1 = cx_cb_a2 = 0;
+        uint32_t te = get_ms_clock();
+        int rc = CX_START(desc, 1, cx_cb, (void *)0x4D35);
+        if (rc & 1) { cx_log("[%s] frame %d StartEncode failed (%d)", label, fi, rc); break; }
+
+        /* Overlap next frame's dual-core repack with CRX hardware encode of current frame */
+        uint32_t t_r0 = get_ms_clock();
+        if (fi + 1 < NF)
+        {
+            if (*use_cpu1 && !cx_repack_dual(m2c[nxt], src, pitch, w, eh, 1, 1, 1, &mi, &mr, &mc)) *use_cpu1 = 0;
+            else if (!*use_cpu1) cx_repack_dual(m2c[nxt], src, pitch, w, eh, 0, 1, 1, &mi, &mr, &mc);
+            s_inv += mi; s_rep += mr; s_cln += mc;
+        }
+        uint32_t t_w0 = get_ms_clock();
+        int to = take_semaphore(cx_sem, 5500);
+        uint32_t wt = get_ms_clock() - t_w0;
+        uint32_t em = get_ms_clock() - te;
+        if (to) { cx_log("[%s] frame %d TIMEOUT", label, fi); cx_quiet = 0; return -1; }
+        uint32_t tot = 0; char wy[64] = "";
+        int cr = cx_collect(mgr, label, "", "", "", w, eh, pitch, desc[6], 0, em, &tot, wy, sizeof(wy));
+        if (cr) { cx_log("[%s] frame %d collect failed: %s", label, fi, wy); break; }
+        s_wt += wt; s_sz += tot; done++;
+        if (fi == 0 || fi == NF - 1)
+            cx_log("[%s] f%d: inv %d rep %d cln %d (c1 %d/%d/%d) wait_enc %d ms, %d B", label, fi,
+                   mi, mr, mc, cx_w1.t_inv, cx_w1.t_rep, cx_w1.t_cln, wt, tot);
+        (void)t_r0;
+    }
+    cx_quiet = 0;
+    uint32_t wall = get_ms_clock() - t_wall0;
+    if (!done) return -2;
+    uint32_t avg_ms = wall / done;
+    uint32_t fps10 = wall ? (uint32_t)((uint64_t)done * 10000 / wall) : 0;
+    uint32_t avg_sz = s_sz / done;
+    uint32_t bpp100 = (uint32_t)((uint64_t)avg_sz * 800 / (w * eh));
+    cx_log("[%s] %d frames in %d ms wall = %d ms/frame (%d.%d fps) | avg c0 inv %d rep %d cln %d, wait_enc %d ms | %d B = %d.%02d bpp",
+           label, done, wall, avg_ms, fps10 / 10, fps10 % 10, s_inv / done, s_rep / done, s_cln / done, s_wt / done, avg_sz, bpp100 / 100, bpp100 % 100);
+    *avg_ms_out = avg_ms; *fps10_out = fps10; *bpp100_out = bpp100;
+    return done;
+}
+
+static void cx_fast_bench(void)
+{
+    if (rp_busy) return;
+    rp_busy = 1;
+    uint32_t t0 = get_ms_clock();
+    uint32_t midr = 0, cpacr = 0;
+    asm volatile("mrc p15, 0, %0, c0, c0, 0" : "=r"(midr));
+    asm volatile("mrc p15, 0, %0, c1, c0, 2" : "=r"(cpacr));
+    cx_log("==== v34 CRX fast dual-core bench, build %s, lv=%d movie=%d allow=%d | MIDR=%08X CPACR=%08X cpu1_ready=%d",
+           build_version, lv, is_movie_mode(), cx_allow, midr, cpacr, is_cpu1_ready);
+
+    FILE *f = 0;
+    int raw_started = 0, rd_started = 0, leak = 0, flag_touched = 0, w1_started = 0;
+    uint32_t mgr = 0;
+    void *ob_lo = 0, *ob_hi = 0, *m2_raw[2] = { 0, 0 };
+    int ob_used = 0;
+    char res[140] = "BUG: exited without a reason (see CRXPRB.LOG)";
+
+    if (!cx_allow) { snprintf(res, sizeof(res), "switch 'CRX probe: allow encoder' ON first"); goto out; }
+    if (RECORDING) { snprintf(res, sizeof(res), "stop recording first"); goto out; }
+    if (ct_on) { snprintf(res, sizeof(res), "save the Canon encode trace first"); goto out; }
+    if (!cx_check(&mgr)) { snprintf(res, sizeof(res), "candidates not confirmed, encoder NOT called"); goto out; }
+    if (!rp_need_lv()) { snprintf(res, sizeof(res), "enter LiveView first"); goto out; }
+
+    f = rp_open_log();
+    {   int was = rp_enable_lv_raw; rp_enable_lv_raw = 1; rp_lv_raw_start(f); rp_enable_lv_raw = was; raw_started = 1; }
+
+    struct rp_geom g; rp_get_geom(&g);
+    cx_log("geometry %dx%d buf %08X pitch %d valid %d", g.w, g.h, g.buf, g.pitch, g.valid);
+    if (!g.valid || g.w > 4095 || (g.w & 15) || (g.h & 1) || g.pitch != g.w * 14 / 8)
+    { snprintf(res, sizeof(res), "geometry %dx%d not supported (need w%%16==0)", g.w, g.h); goto out; }
+    uint32_t w = g.w, h = g.h, pitch = g.pitch, rawbytes = pitch * h;
+
+    rp_rec_zc_run = 0; rp_rd_n = 2;
+    if (!rp_rd_start(f, &g)) { snprintf(res, sizeof(res), "raw redirect not confirmed"); goto out; }
+    rd_started = 1;
+    msleep(250);
+    if (!rp_rd_switch(1)) { snprintf(res, sizeof(res), "could not park Canon on buffer 1"); goto out; }
+    msleep(150);
+    uint32_t b0 = rp_rd_buf[0], b1 = rp_rd_buf[1];
+    uint32_t b0c = (uint32_t)CACHEABLE(b0), b1c = (uint32_t)CACHEABLE(b1);
+
+    /* Allocate encoder output regions + two 64-byte-aligned work buffers */
+    ob_lo = fio_malloc(CX_OUT_BYTES + 4096);
+    ob_hi = fio_malloc(CX_OUT_BYTES + 4096);
+    m2_raw[0] = fio_malloc(rawbytes + 128);
+    m2_raw[1] = fio_malloc(rawbytes + 128);
+    if (!ob_lo || !ob_hi || !m2_raw[0] || !m2_raw[1])
+    {
+        cx_log("alloc failed: ob %08X %08X m2 %08X %08X", (uint32_t)ob_lo, (uint32_t)ob_hi, (uint32_t)m2_raw[0], (uint32_t)m2_raw[1]);
+        snprintf(res, sizeof(res), "not enough memory for double-buffered bench");
+        goto out;
+    }
+    uint8_t *m2c[2]; uint32_t m2_enc[2];
+    for (int k = 0; k < 2; k++)
+    {
+        uint32_t a = ((uint32_t)CACHEABLE(m2_raw[k]) + 63) & ~63u;
+        m2c[k] = (uint8_t *)a;
+        m2_enc[k] = (rp_rd_orig & 0x40000000) ? (uint32_t)UNCACHEABLE(a) : a;
+    }
+
+    /* Spawn cpu1 worker if cpu1 is ready */
+    int use_cpu1 = 0;
+    if (is_cpu1_ready)
+    {
+        struct semaphore *g0 = cx_w1.go, *d0 = cx_w1.done;
+        memset(&cx_w1, 0, sizeof(cx_w1));
+        cx_w1.go = g0 ? g0 : create_named_semaphore("crx_w1_go", 0);
+        cx_w1.done = d0 ? d0 : create_named_semaphore("crx_w1_dn", 0);
+        while (cx_w1.go && take_semaphore(cx_w1.go, 1) == 0) {}
+        while (cx_w1.done && take_semaphore(cx_w1.done, 1) == 0) {}
+        if (cx_w1.go && cx_w1.done)
+        {
+            task_create_ex("crx_w1", 0x18, 0x1000, cx_cpu1_worker, 0, 1);
+            w1_started = 1;
+            use_cpu1 = 1;
+            cx_log("cpu1 worker started");
+        }
+    }
+
+    /* Phase 1: A/B timing + on-camera bit-exactness check on frozen buffer 0 */
+    {
+        rp_dcache_inv(b0c, rawbytes);
+        uint32_t ta = get_ms_clock();
+        cx_repack_fast(m2c[0], (const uint8_t *)b0c, pitch, w, h);
+        uint32_t t_old = get_ms_clock() - ta;
+
+        uint32_t mi1 = 0, mr1 = 0, mc1 = 0;
+        cx_repack_dual(m2c[1], (const uint8_t *)b0c, pitch, w, h, 0, 1, 1, &mi1, &mr1, &mc1);
+        uint32_t diff1 = 0;
+        for (uint32_t i = 0; i < rawbytes; i++) if (m2c[0][i] != m2c[1][i]) diff1++;
+
+        uint32_t mi2 = 0, mr2 = 0, mc2 = 0, diff2 = 0;
+        int ok2 = 0;
+        if (use_cpu1)
+        {
+            memset(m2c[1], 0, rawbytes);
+            ok2 = cx_repack_dual(m2c[1], (const uint8_t *)b0c, pitch, w, h, 1, 1, 1, &mi2, &mr2, &mc2);
+            if (!ok2) use_cpu1 = 0;
+            for (uint32_t i = 0; i < rawbytes; i++) if (m2c[0][i] != m2c[1][i]) diff2++;
+        }
+        cx_log("A/B (2096x%d): old 1-core %d ms | v34 1-core inv %d rep %d cln %d (tot %d, diff %d) | v34 2-core(%d) inv %d rep %d cln %d (tot %d, c1 %d/%d/%d, diff %d)",
+               h, t_old, mi1, mr1, mc1, mi1 + mr1 + mc1, diff1, ok2, mi2, mr2, mc2, mi2 + mr2 + mc2, cx_w1.t_inv, cx_w1.t_rep, cx_w1.t_cln, diff2);
+        if (diff1 || diff2) { snprintf(res, sizeof(res), "repack mismatch (%d/%d B), aborting", diff1, diff2); goto out; }
+    }
+
+    /* Setup encoder bypass hook & regions */
+    uint32_t fl0 = MEM(mgr + CX_F_INIT);
+    if (fl0) { msleep(100); MEM(mgr + CX_F_INIT) = 0; }
+    flag_touched = 1;
+    uint32_t olo = ((uint32_t)UNCACHEABLE(ob_lo) + 4095) & ~4095u, ohi = ((uint32_t)UNCACHEABLE(ob_hi) + 4095) & ~4095u;
+    memset((void *)olo, 0, CX_OUT_BYTES);
+    memset((void *)ohi, 0, CX_OUT_BYTES);
+    cx_inj_lo = olo; cx_inj_hi = ohi; cx_inj_size = CX_OUT_BYTES;
+    cx_inj_hit = cx_inj_calls = 0;
+    int hr = cx_hook_install();
+    if (hr) { snprintf(res, sizeof(res), "CBR hook failed (%d)", hr); goto out; }
+    cx_inj_armed = 1;
+    ob_used = 1;
+    if (!cx_sem) cx_sem = create_named_semaphore("crx_probe", 0);
+
+    /* Save frozen raw (Canon layout) + encode its 2-core repacked m2c[1] for offline lossless check */
+    {
+        FILE *o = FIO_CreateFile("ML/LOGS/CRXRAW2.BIN");
+        if (o) { FIO_WriteFile(o, (void *)b0, rawbytes); FIO_CloseFile(o); }
+        uint32_t desc[11] = { 0, w, h, 0, 0, 14, m2_enc[1], w, 0, 0, 0 };
+        uint32_t em = 0, tot = 0; char wy[64] = "";
+        int r1 = cx_run(mgr, desc, "V34 chk", &em);
+        if (r1) { leak = (r1 == 1); snprintf(res, sizeof(res), "check encode failed (%d)", r1); goto out; }
+        int c1 = cx_collect(mgr, "V34 chk", "ML/LOGS/CRXENC2.BIN", "ML/LOGS/CRXLO2.BIN", "ML/LOGS/CRXHI2.BIN", w, h, pitch, desc[6], 1, em, &tot, wy, sizeof(wy));
+        if (c1) { leak = (c1 == -1); snprintf(res, sizeof(res), "check collect: %s", wy); goto out; }
+    }
+
+    /* Phase 2: 12-frame pipelined 2-core benchmark at full 2096x1164 */
+    uint32_t ms_full = 0, fps_full = 0, bpp_full = 0;
+    int n_full = cx_pipe_run(mgr, w, h, pitch, 0, b1c, m2c, m2_enc, &use_cpu1, "FULL", &ms_full, &fps_full, &bpp_full);
+    if (n_full < 0) { leak = (n_full == -1); snprintf(res, sizeof(res), "FULL bench failed (%d) - restart", n_full); goto out; }
+
+    /* Phase 3: 12-frame pipelined 2-core benchmark at 2096x900 (y_off = 132, RGGB phase kept) */
+    uint32_t ms_900 = 0, fps_900 = 0, bpp_900 = 0;
+    if (h >= 900)
+    {
+        MEM(mgr + CX_F_INIT) = 0;   /* re-init encoder id 0 for height 900 */
+        msleep(50);
+        uint32_t y_off = ((h - 900) / 2) & ~7u;
+        int n_900 = cx_pipe_run(mgr, w, 900, pitch, y_off, b1c, m2c, m2_enc, &use_cpu1, "900p", &ms_900, &fps_900, &bpp_900);
+        if (n_900 < 0) { leak = (n_900 == -1); snprintf(res, sizeof(res), "900p bench failed (%d) - restart", n_900); goto out; }
+        snprintf(res, sizeof(res), "full %dms(%d.%dfps) 900p %dms(%d.%dfps) %d.%02dbpp - restart",
+                 ms_full, fps_full / 10, fps_full % 10, ms_900, fps_900 / 10, fps_900 % 10, bpp_900 / 100, bpp_900 % 100);
+    }
+    else
+        snprintf(res, sizeof(res), "full %dms(%d.%dfps) %d.%02dbpp - restart", ms_full, fps_full / 10, fps_full % 10, bpp_full / 100, bpp_full % 100);
+
+out:
+    if (w1_started)
+    {
+        cx_w1.stop = 1;
+        asm volatile("dmb" : : : "memory");
+        give_semaphore(cx_w1.go);
+        take_semaphore(cx_w1.done, 1000);
+        cx_log("cpu1 worker stopped (ran %d jobs)", cx_w1.ran);
+    }
+    cx_hook_remove();
+    if (!leak)
+    {
+        if (m2_raw[0]) fio_free(m2_raw[0]);
+        if (m2_raw[1]) fio_free(m2_raw[1]);
+    }
+    if (!ob_used && ob_lo) { fio_free(ob_lo); fio_free(ob_hi); }
+    if (ob_used) cx_log("encoder output regions %08X / %08X kept allocated on purpose: restart the camera before taking photos", cx_inj_lo, cx_inj_hi);
+    if (flag_touched && mgr)
+    {
+        msleep(100);
+        if (!leak) { MEM(mgr + CX_F_INIT) = 0; cx_log("encoder id 0 config released"); }
+        else cx_log("encoder in unknown state: restart the camera");
+    }
+    if (rd_started)
+    {
+        if (leak)
+        {
+            MEM(rp_rd_addr) = rp_rd_orig;
+            rp_rd_wait_dest(rp_rd_orig, 500);
+            rp_rd_active = 0;
+            for (int i = 0; i < RP_RD_MAXBUF; i++) rp_rd_mem[i] = 0;
+            cx_log("redirect restored, buffers leaked on purpose");
+        }
+        else rp_rd_stop(f);
+    }
+    if (raw_started) rp_lv_raw_stop(f);
+    if (f) FIO_CloseFile(f);
+    cx_log("done in %d ms: %s", get_ms_clock() - t0, res);
+    NotifyBox(7000, "CRX v34: %s", res);
+    rp_busy = 0;
+}
+
 #endif /* M50_WITH_CRX */
 
 static MENU_UPDATE_FUNC(rp_mp_menu_update)
@@ -3760,6 +4179,14 @@ static struct menu_entry rp_menu[] = {
                 .icon_type = IT_ACTION,
                 .help   = "Read-only: records Canon's own CR3 encode requests (input",
                 .help2  = "address, size, pack settings, 16 KB of input). Then take RAW photos.",
+            },
+            {
+                .name   = "CRX fast dual-core bench (exp.)",
+                .priv   = cx_fast_bench,
+                .select = run_in_separate_task,
+                .icon_type = IT_ACTION,
+                .help   = "Benchmarks aligned dual-core (cpu0+cpu1) repack + pipelined CRX encode",
+                .help2  = "at 2096x1164 and 2096x900 (12 frames each). Needs allow switch + LV.",
             },
             {
                 .name   = "CRX HW LSB-first test (exp.)",

@@ -180,3 +180,11 @@ counters 0/0, EncBufNum (mgr+0x394/+0x398) 0/0 before and after.
 - Menu: Debug > M50 RAW probe > "CRX HW LSB-first test (exp.)". Needs "CRX probe: allow encoder" ON and LiveView.
 - Redirect ch 3 (2 buffers), log pack state, set 0x127B0 = 0 only if it is 1, wait 3 frames, park Canon on buffer 1, restore 0x127B0 (also at every exit), save ML/LOGS/CRXHWRAW.BIN, OB check both layouts, encode buffer 0 directly (no repack, no cache clean, v29 bypass), save CRXHWENC.BIN / CRXHWLO / CRXHWHI. Log CRXPRB.LOG.
 - bss: rp_ft (RECFRM.CSV timing, 2000 rows) moved to the heap. _bss_end 0x16e300.
+
+## probe37: variant 18 result (bit 20 / 0x127B0 test)
+- Bit 20 did flip in hardware (ch3 C0100020 -> C0000020 -> restored), but the captured frame stayed in Canon's LiveView layout (OB 2047 dev 5 in LV order, garbage in LSB order) and encoded at 14.04 bpp in 13 ms. So bit 20 is not a live bit-order switch.
+
+## v34 (variant 19): fast dual-core aligned repack + pipelined CRX encode benchmark
+- Menu: Debug > M50 RAW probe > "CRX fast dual-core bench (exp.)". Needs "CRX probe: allow encoder" ON and LiveView.
+- Optimisations: (1) aligned 16-px (28 B = 7 uint32_t) Thumb-2 inner loop (`-O3`, `pld`, no 64-bit math); (2) invalidate-only (`c7,c6,1`) on src and clean-only (`c7,c10,1`) on dst; (3) dual-core (`cpu0` + `cpu1` via `task_create_ex`), split on a multiple of 8 rows so the byte boundary is 32-byte aligned; (4) pipelined double-buffered encode overlapping CRX hardware encode of frame N with dual-core repack of frame N+1; (5) tests both 2096x1164 and 2096x900 (y_off=128).
+- Also logs MIDR, CPACR (to check NEON/VFP status safely without executing VFP instructions), and verifies 0 differing bytes between old/new 1-core/2-core repack on camera, saving CRXRAW2.BIN + CRXENC2.BIN for offline check.
