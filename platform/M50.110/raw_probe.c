@@ -2463,103 +2463,47 @@ static inline uint32_t cx_cpu(uint32_t a) { return (a & 0x3FFFFFFF) | 0x40000000
  * only if the table arrives empty, put two buffers of ours into it. Descriptor 'line': the R port and
  * Canon's own M50 caller pass the width in PIXELS (2096), not bytes (3668): kept. */
 #define CX_A_CBR        0xE024B756u
+#define CX_A_RSC_CALL   0xE024BCC8u             /* inside algsmgrStartEncode: ldr r2,=E024B791; ldr r0,=E024B757; bl E0571970 */
 #define CX_OUT_BYTES    (4 * 1024 * 1024)       /* per region; one 2096x1164 14-bit frame compresses to ~1.5 MB per plane */
 static volatile uint32_t cx_inj_lo, cx_inj_hi, cx_inj_size;
 static volatile int cx_inj_armed, cx_inj_hit, cx_inj_calls;
-static volatile uint32_t cx_inj_seen_cnt = 0xFFFF, cx_inj_seen_e0[4];
 
-void cx_cbr_adjust(uint32_t mgr, uint32_t *tab)
+/* v29: intercept algsmgrStartEncode right before it posts a Wait AlgsBUF request to Canon's RscMgr (E0571970).
+ * In LV movie mode RscMgr never answers that request, and a 2nd StartEncode while the 1st is still pending
+ * makes RscMgr ASSERT at SrmActionMemory.c:3324 (probe32). When armed, skip RscMgr completely and call
+ * _algsmgrAllocateResourceCompleteCBR(mgr, tab) immediately with our two 4 MB regions (~0 ms wait, RscMgr untouched). */
+void cx_rsc_bypass(uint32_t mgr)
 {
-    if (!tab) return;
     cx_inj_calls++;
-    cx_inj_seen_cnt = tab[0x240 / 4];
-    cx_inj_seen_e0[0] = tab[0]; cx_inj_seen_e0[1] = tab[0x90 / 4]; cx_inj_seen_e0[2] = tab[0x120 / 4]; cx_inj_seen_e0[3] = tab[0x1B0 / 4];
-    if (!cx_inj_armed || tab[0x240 / 4] != 0) return;      /* Canon granted memory itself: leave it */
-    tab[0x000 / 4] = cx_inj_lo;
-    tab[0x090 / 4] = cx_inj_hi;
-    tab[0x120 / 4] = cx_inj_size;
-    tab[0x1B0 / 4] = 0;
-    tab[0x240 / 4] = 1;
-    tab[0x244 / 4] = 1;
-    cx_inj_hit++;
+    if (cx_inj_armed && cx_inj_lo && cx_inj_hi)
+    {
+        static uint32_t tab[0x248 / 4];
+        memset(tab, 0, sizeof(tab));
+        tab[0x000 / 4] = cx_inj_lo;
+        tab[0x090 / 4] = cx_inj_hi;
+        tab[0x120 / 4] = cx_inj_size;
+        tab[0x240 / 4] = 1;
+        tab[0x244 / 4] = 1;
+        cx_inj_hit++;
+        ((void (*)(uint32_t, uint32_t *))(CX_A_CBR | 1))(mgr, tab);
+    }
+    else
+    {
+        ((void (*)(uint32_t, uint32_t, uint32_t))(0xE0571971))(0xE024B757, mgr, 0xE024B791);
+    }
 }
 
-/* replaces the first 8 bytes of the CBR (push {r4-r6,lr}; movs r4,r0; mov r5,r1; bne E024B76C): calls the
- * adjuster with everything saved, redoes those instructions, continues at E024B75E (eq) or E024B76C (ne) */
-void __attribute__((noinline, naked, aligned(4))) cx_cbr_hook(void)
+void __attribute__((noinline, naked, aligned(4))) cx_rsc_hook(void)
 {
     asm volatile(
-        "push {r0-r11, lr}\n"
-        "sub  sp, #4\n"
-        "ldr  r3, =cx_cbr_adjust\n"
+        "mov  r0, r4\n"
+        "ldr  r3, =cx_rsc_bypass\n"
         "blx  r3\n"
-        "add  sp, #4\n"
-        "pop  {r0-r11, lr}\n"
-        "push {r4, r5, r6, lr}\n"
-        "movs r4, r0\n"
-        "mov  r5, r1\n"
-        "ldr  r3, =0xE024B76D\n"
-        "ldr  r2, =0xE024B75F\n"
-        "bne  1f\n"
-        "bx   r2\n"
-        "1:\n"
-        "bx   r3\n"
+        "ldr  pc, =0xE024BCD1\n"
         ".ltorg\n");
 }
 
-/* ---- v23: trace hooks ---------------------------------------------------------------
- * v22 showed the CBR is never called, so the failure is upstream. Four more 8-byte hooks (same method as
- * the CBR hook) record, into a small RAM ring that is dumped after the test, whether
- *   1 algsmgr's task entered algsmgrStartEncode (E024BBA4):   r0 mgr, r1 request, mgr+0x150, +0xEC, +0xF0
- *   2 it asked Canon's RscMgr for memory (E0571974, inside the request builder E0571970): cbr1, ctx, cbr2
- *   3 RscMgr's dispatcher (E051FADA) received a type 0x47 message: RscMgr arg, message, state (+0x150)
- *   4 the CBR was reached (E024B756)
- * Nothing is changed by 1-3 (the replaced instructions are redone); they only record. */
-#define CX_TR_N 48
-static volatile uint32_t cx_tr[CX_TR_N][9];
-static volatile int cx_tr_n;
-
-void cx_trace_hit(uint32_t *regs, uint32_t id)
-{
-    uint32_t a = regs[0], b = regs[1], c = regs[2], x = 0, y = 0, z = 0;
-    if (id == 3)
-    {
-        if (!rp_valid_ram_ptr(b) || MEM(b + 8) != 0x47) return;
-        x = rp_valid_ram_ptr(a) ? MEM(a + 0x150) : 0xFFFFFFFF;
-        y = MEM(b + 0xC); z = MEM(b + 0x10);
-    }
-    else if (id == 1 && rp_valid_ram_ptr(a))
-    {
-        x = MEM(a + 0x150); y = MEM(a + 0xEC); z = MEM(a + 0xF0);
-    }
-    int i = cx_tr_n;
-    if (i >= CX_TR_N) return;
-    cx_tr_n = i + 1;
-    cx_tr[i][0] = get_ms_clock(); cx_tr[i][1] = id; cx_tr[i][2] = a; cx_tr[i][3] = b; cx_tr[i][4] = c;
-    cx_tr[i][5] = x; cx_tr[i][6] = y; cx_tr[i][7] = z; cx_tr[i][8] = regs[12];
-}
-
-#define CX_TRAMP_HEAD(id) \
-        "push {r0-r11, lr}\n" \
-        "sub  sp, #4\n" \
-        "add  r0, sp, #4\n" \
-        "movs r1, #" #id "\n" \
-        "ldr  r3, =cx_trace_hit\n" \
-        "blx  r3\n" \
-        "add  sp, #4\n" \
-        "pop  {r0-r11, lr}\n"
-
-/* 1: E024BBA4: push.w {r4-r8,sb,lr}; mov r6,r1; sub sp,#0x1c  -> E024BBAC */
-void __attribute__((noinline, naked, aligned(4))) cx_hook_1(void)
-{
-    asm volatile(CX_TRAMP_HEAD(1)
-        ".inst.w 0xE92D43F0\n"
-        ".inst.n 0x460E\n"
-        ".inst.n 0xB087\n"
-        "ldr pc, =0xE024BBAD\n"
-        ".ltorg\n");
-}
-#define CX_NHOOKS 2
+#define CX_NHOOKS 1
 static struct patch cx_hook_patch[CX_NHOOKS];
 static uint8_t cx_hook_code[CX_NHOOKS][8];
 static int cx_hook_on;
@@ -2567,20 +2511,15 @@ static int cx_hook_on;
 static int cx_hook_install(void)
 {
     struct function_hook_patch fp[CX_NHOOKS] = {
-        { .patch_addr = CX_A_CBR, .orig_content = { 0x70, 0xB5, 0x04, 0x00, 0x0D, 0x46, 0x06, 0xD1 },
-          .target_function_addr = (uint32_t)cx_cbr_hook, .description = "algsmgr resource CBR" },
-        { .patch_addr = 0xE024BBA4, .orig_content = { 0x2D, 0xE9, 0xF0, 0x43, 0x0E, 0x46, 0x87, 0xB0 },
-          .target_function_addr = (uint32_t)cx_hook_1, .description = "algsmgrStartEncode (task side) trace" },
+        { .patch_addr = CX_A_RSC_CALL, .orig_content = { 0xB3, 0x4A, 0xB4, 0x48, 0x25, 0xF3, 0x50, 0xFE },
+          .target_function_addr = (uint32_t)cx_rsc_hook, .description = "algsmgrStartEncode RscMgr bypass" },
     };
     memset(cx_hook_patch, 0, sizeof(cx_hook_patch));
-    cx_tr_n = 0;
     for (int i = 0; i < CX_NHOOKS; i++)
         if (convert_f_patch_to_patch(&fp[i], &cx_hook_patch[i], cx_hook_code[i])) return -1;
-    /* v24: one at a time, each logged BEFORE it is applied (the log is append/close per line, so it shows how far we got) */
     cx_log("MMU remap pool: %d pages, %d L2 tables, backing RAM %08X, L1 %08X",
            global_mmu_conf.max_64k_pages_remapped, global_mmu_conf.max_L2_tables, (uint32_t)global_mmu_conf.phys_mem_pages,
            (uint32_t)global_mmu_conf.L1_table);
-    int done = 0;
     for (int i = 0; i < CX_NHOOKS; i++)
     {
         cx_log("  applying hook %d at %08X (%s)...", i, fp[i].patch_addr, fp[i].description);
@@ -2592,7 +2531,6 @@ static int cx_hook_install(void)
             cx_hook_on = 0;
             return r ? r : -2;
         }
-        done++;
         cx_hook_on = 1;
     }
     return 0;
@@ -2602,18 +2540,8 @@ static void cx_hook_remove(void)
 {
     if (!cx_hook_on) return;
     cx_inj_armed = 0;
-    unpatch_memory(CX_A_CBR);
-    unpatch_memory(0xE024BBA4);
+    unpatch_memory(CX_A_RSC_CALL);
     cx_hook_on = 0;
-}
-
-static void cx_tr_dump(void)
-{
-    int n = cx_tr_n;
-    cx_log("trace ring: %d entries (1 algsmgr task entry, 2 RscMgr request, 3 RscMgr got type 0x47, CBR counted separately)", n);
-    for (int i = 0; i < n && i < CX_TR_N; i++)
-        cx_log("  t=%7d id %d a %08X b %08X c %08X | x %08X y %08X z %08X | lr %08X", cx_tr[i][0], cx_tr[i][1], cx_tr[i][2],
-               cx_tr[i][3], cx_tr[i][4], cx_tr[i][5], cx_tr[i][6], cx_tr[i][7], cx_tr[i][8]);
 }
 
 /* what the manager holds: encoder buffer table as copied by the CBR (mgr+0x154...) */
@@ -2736,50 +2664,29 @@ struct cx_fhdr      /* same layout as the EOS R port's CRXTEST.BIN header, pack[
     uint32_t entry_size[64];
 };
 
-/* v25: one StartEncode with the 2.5 s / self-answer / 5.5 s logic. Returns 0 = callback came, 1 = timeout, 2 = StartEncode failed */
+/* v29: one StartEncode (RscMgr bypass hook answers immediately). Returns 0 = callback came, 1 = timeout, 2 = StartEncode failed */
+static int cx_quiet;      /* multi-frame loop: no region scan, no file, no per-entry log */
 static int cx_run(uint32_t mgr, uint32_t *desc, const char *tag, uint32_t *ms)
 {
-    cx_sem = create_named_semaphore("crx_probe", 0);    /* fresh each run (a late callback of an earlier run can't leak in) */
+    if (!cx_sem) cx_sem = create_named_semaphore("crx_probe", 0);
+    else while (take_semaphore(cx_sem, 1) == 0) {}
     cx_cb_n = 0; cx_cb_a1 = cx_cb_a2 = 0;
-    int tr0 = cx_tr_n, cb0 = cx_inj_calls;
-    cx_log("[%s] StartEncode desc: type %d %dx%d bpp %d addr %08X line %d", tag, desc[0], desc[1], desc[2], desc[5], desc[6], desc[7]);
+    int hit0 = cx_inj_hit;
+    if (!cx_quiet) cx_log("[%s] StartEncode desc: type %d %dx%d bpp %d addr %08X line %d", tag, desc[0], desc[1], desc[2], desc[5], desc[6], desc[7]);
     uint32_t te = get_ms_clock();
     int rc = CX_START(desc, 1, cx_cb, (void *)0x4D35);
-    cx_log("[%s] StartEncode returned %d", tag, rc);
+    if (!cx_quiet || (rc & 1)) cx_log("[%s] StartEncode returned %d", tag, rc);
     if (rc & 1) return 2;
-    int to = take_semaphore(cx_sem, 2500);
-    if (to && cx_inj_calls == cb0)
-    {   /* Canon's resource manager queued the request and did not answer: answer it ourselves, exactly once, if it was seen */
-        cx_log("[%s] no resource answer after %d ms", tag, (int)(get_ms_clock() - te));
-        cx_tr_dump();
-        cx_tab_dump(mgr, "at 2.5 s");
-        /* hook 1 = algsmgr's task entered algsmgrStartEncode for THIS request (the request to Canon's resource manager is made
-         * right after, always with callback E024B757 and context = the manager: seen identical in every run since v24) */
-        uint32_t rq_cbr = CX_A_CBR | 1, rq_ctx = mgr; int rq = 0;
-        for (int i = tr0; i < cx_tr_n && i < CX_TR_N; i++) if (cx_tr[i][1] == 1 && cx_tr[i][2] == mgr) rq++;
-        cx_log("[%s] algsmgr task entries seen for this request: %d (callback %08X ctx %08X assumed)", tag, rq, rq_cbr, rq_ctx);
-        if (rq == 1 && rq_ctx == mgr && (rq_cbr & ~1u) == CX_A_CBR)
-        {
-            static uint32_t tab[0x248 / 4];
-            memset(tab, 0, sizeof(tab));
-            tab[0x000 / 4] = cx_inj_lo; tab[0x090 / 4] = cx_inj_hi; tab[0x120 / 4] = cx_inj_size; tab[0x1B0 / 4] = 0;
-            tab[0x240 / 4] = 1; tab[0x244 / 4] = 1;
-            cx_log("[%s] answering the request ourselves (CBR %08X, ctx %08X, our 2 regions)", tag, rq_cbr, rq_ctx);
-            ((void (*)(uint32_t, uint32_t *))rq_cbr)(rq_ctx, tab);
-            cx_log("[%s] CBR returned; waiting for the encoder (5.5 s)", tag);
-        }
-        else cx_log("[%s] not answering: request not seen exactly once with the expected callback/context", tag);
-        to = take_semaphore(cx_sem, 5500);
-    }
+    int to = take_semaphore(cx_sem, 5500);
     *ms = get_ms_clock() - te;
-    cx_log("[%s] cb count %d ctx %X a1 %08X a2 %08X, counters %d/%d, %d ms%s", tag, cx_cb_n, cx_cb_ctx, cx_cb_a1, cx_cb_a2,
-           MEM(mgr + CX_F_CNT0), MEM(mgr + CX_F_CNT1), *ms, to ? " TIMEOUT" : "");
+    if (!cx_quiet || to)
+        cx_log("[%s] cb count %d ctx %X a1 %08X a2 %08X, counters %d/%d, bypass +%d, %d ms%s", tag, cx_cb_n, cx_cb_ctx, cx_cb_a1, cx_cb_a2,
+               MEM(mgr + CX_F_CNT0), MEM(mgr + CX_F_CNT1), cx_inj_hit - hit0, *ms, to ? " TIMEOUT" : "");
     return to ? 1 : 0;
 }
 
 /* read the result of one encode, save it, free it. Returns the compressed total in *total (0 if nothing usable).
  * Always saves what the encoder wrote when it is sane (<= 2 x region size), even if it is bigger than the raw frame. */
-static int cx_quiet;      /* v27: multi-frame loop: no region scan, no file, no per-entry log */
 static int cx_collect(uint32_t mgr, const char *tag, const char *encfile, const char *lofile, const char *hifile,
                       uint32_t w, uint32_t h, uint32_t pitch, uint32_t addr, uint32_t frozen, uint32_t enc_ms, uint32_t *total_out, char *why, int whyn)
 {
@@ -2787,12 +2694,12 @@ static int cx_collect(uint32_t mgr, const char *tag, const char *encfile, const 
     uint32_t sig = MEM(mgr);
     uint32_t hd = cx_handle_from(cx_cb_a1, sig);
     if (!hd) { snprintf(why, whyn, "callback gave no handle (a1 %08X)", cx_cb_a1); return -1; }
-    cx_log("[%s] handle %08X: %08X %08X %08X %08X %08X %08X %08X %08X %08X", tag, hd, MEM(hd), MEM(hd + 4), MEM(hd + 8),
+    if (!cx_quiet) cx_log("[%s] handle %08X: %08X %08X %08X %08X %08X %08X %08X %08X %08X", tag, hd, MEM(hd), MEM(hd + 4), MEM(hd + 8),
            MEM(hd + 12), MEM(hd + 16), MEM(hd + 20), MEM(hd + 24), MEM(hd + 28), MEM(hd + 32));
     uint32_t ha = 0, hs = 0, n = 0, *ea = 0, *es = 0;
     int r1 = CX_HDR(hd, &ha, &hs);
     int r2 = CX_RING(hd, &n, &ea, &es);
-    cx_log("[%s] GetMainHeader %d: addr %08X size %d | GetRingList %d: %d entries, tables %08X %08X", tag, r1, ha, hs, r2, n, (uint32_t)ea, (uint32_t)es);
+    if (!cx_quiet) cx_log("[%s] GetMainHeader %d: addr %08X size %d | GetRingList %d: %d entries, tables %08X %08X", tag, r1, ha, hs, r2, n, (uint32_t)ea, (uint32_t)es);
     int sane = !r1 && !r2 && n && n <= 64 && hs && hs <= 4096 && rp_valid_ram_ptr((uint32_t)ea) && rp_valid_ram_ptr((uint32_t)es);
     if (!sane) snprintf(why, whyn, "no usable data (hdr %d ring %d n %d)", r1, r2, n);
     uint32_t total = 0;
@@ -2854,10 +2761,10 @@ static int cx_collect(uint32_t mgr, const char *tag, const char *encfile, const 
     }
     {
         int rf = CX_FREE(hd, 0, 0);
-        cx_log("[%s] FreeEncBuffer %d", tag, rf);
+        if (!cx_quiet || rf) cx_log("[%s] FreeEncBuffer %d", tag, rf);
         uint64_t tf = get_us_clock();
         while ((MEM(mgr + CX_F_CNT0) || MEM(mgr + CX_F_CNT1)) && get_us_clock() - tf < 500000) msleep(2);
-        cx_log("[%s] counters after free %d/%d (%d us)", tag, MEM(mgr + CX_F_CNT0), MEM(mgr + CX_F_CNT1), (int)(get_us_clock() - tf));
+        if (!cx_quiet) cx_log("[%s] counters after free %d/%d (%d us)", tag, MEM(mgr + CX_F_CNT0), MEM(mgr + CX_F_CNT1), (int)(get_us_clock() - tf));
         if (!cx_quiet) msleep(300);
     }
     if (!sane) return -2;
@@ -2939,7 +2846,7 @@ static void cx_encode_one(void)
     if (rp_busy) return;
     rp_busy = 1;
     uint32_t t0 = get_ms_clock();
-    cx_log("==== v27 CRX encode (single + 12-frame chain), build %s, lv=%d movie=%d allow=%d", build_version, lv, is_movie_mode(), cx_allow);
+    cx_log("==== v29 CRX encode (RscMgr bypass + 12-frame chain), build %s, lv=%d movie=%d allow=%d", build_version, lv, is_movie_mode(), cx_allow);
     FILE *f = 0;
     int raw_started = 0, rd_started = 0, leak = 0, flag_touched = 0;
     uint32_t mgr = 0;
@@ -3005,7 +2912,7 @@ static void cx_encode_one(void)
     memset((void *)olo, 0, CX_OUT_BYTES);
     memset((void *)ohi, 0, CX_OUT_BYTES);
     cx_inj_lo = olo; cx_inj_hi = ohi; cx_inj_size = CX_OUT_BYTES;
-    cx_inj_hit = cx_inj_calls = 0; cx_inj_seen_cnt = 0xFFFF;
+    cx_inj_hit = cx_inj_calls = 0;
     int hr = cx_hook_install();
     cx_log("output regions: lower %08X upper %08X size %08X (zeroed); CBR hook %s (%d)", olo, ohi, CX_OUT_BYTES, hr ? "FAILED" : "installed", hr);
     if (hr) { snprintf(res, sizeof(res), "CBR hook not installed (%d)%s, encoder NOT called", hr, (hr & 0x800) ? " (pages used up: restart)" : ""); goto out; }
@@ -3031,7 +2938,6 @@ static void cx_encode_one(void)
     {
         leak = 1;
         snprintf(res, sizeof(res), "TIMEOUT: no callback after answering, restart the camera");
-        cx_tr_dump();
         goto out;
     }
     {
@@ -3099,7 +3005,6 @@ static void cx_encode_one(void)
         }
         snprintf(res + strlen(res), sizeof(res) - strlen(res), " - restart the camera");
     }
-    cx_tr_dump();
 
 out:
     cx_hook_remove();
